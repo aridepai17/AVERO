@@ -1,6 +1,7 @@
-import { statSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { Project, ts } from 'ts-morph';
+import { fallbackAdapter } from './adapters/fallback.ts';
 import { extractImports } from './extract.ts';
 import { dedupeEdges, fanCounts } from './graph.ts';
 import { createResolver } from './resolve.ts';
@@ -9,27 +10,31 @@ import {
     type Coverage,
     type Edge,
     type ImportStatus,
+    type OmittedRoute,
     type ParseResult,
     type ParsedFile,
+    type Route,
     type SkippedFile,
     type StatusCounts,
+    type WithheldRoutes,
 } from './types.ts';
-import { walkRepository, type WalkResult } from './walk.ts';
+import { fromProject, walkRepository, withinProject, type WalkResult } from './walk.ts';
 
 export type Selection = { root: string; walk: WalkResult };
 
-export function parseRepository(directory: string): ParseResult {
-    return parseSelection(selectFiles(directory));
+export async function parseRepository(directory: string): Promise<ParseResult> {
+    return parseSelection(await selectFiles(directory));
 }
 
 // Selecting and parsing are separate calls so a caller can report which one
 // it's in; together they are exactly parseRepository.
-export function selectFiles(directory: string): Selection {
+export async function selectFiles(directory: string): Promise<Selection> {
     const root = path.resolve(directory);
-    if (!statSync(root, { throwIfNoEntry: false })?.isDirectory()) {
+    const info = await stat(root).catch(() => null);
+    if (!info?.isDirectory()) {
         throw new Error(`Not a directory: ${root}`);
     }
-    return { root, walk: walkRepository(root) };
+    return { root, walk: await walkRepository(root) };
 }
 
 export function parseSelection({ root, walk }: Selection): ParseResult {
@@ -147,16 +152,71 @@ export function parseSelection({ root, walk }: Selection): ParseResult {
     const paths = parsed.map((entry) => entry.candidate.path);
     const fan = fanCounts(paths, edges);
     const files: ParsedFile[] = parsed
-        .map(({ candidate }) => ({
-            path: candidate.path,
-            module: candidate.module,
-            lines: candidate.lines,
-            bytes: candidate.bytes,
-            hash: candidate.hash,
-            fanIn: fan.get(candidate.path)?.fanIn ?? 0,
-            fanOut: fan.get(candidate.path)?.fanOut ?? 0,
-        }))
+        .map(({ candidate, sourceFile }) => {
+            const adapter = walk.adapters.get(candidate.project) ?? fallbackAdapter;
+            const projectRelativePath = withinProject(candidate.project, candidate.path);
+            return {
+                path: candidate.path,
+                module: candidate.module,
+                lines: candidate.lines,
+                bytes: candidate.bytes,
+                hash: candidate.hash,
+                fanIn: fan.get(candidate.path)?.fanIn ?? 0,
+                fanOut: fan.get(candidate.path)?.fanOut ?? 0,
+                reachedBy: adapter.reachedBy(projectRelativePath),
+                role: adapter.roleOf({ path: projectRelativePath, source: sourceFile }),
+            };
+        })
         .sort((a, b) => a.path.localeCompare(b.path));
+
+    const routes: Route[] = [];
+    const omitted: OmittedRoute[] = [];
+    const withheld: WithheldRoutes[] = [];
+
+    for (const proj of walk.projects) {
+        const adapter = walk.adapters.get(proj.path) ?? fallbackAdapter;
+        const projectFiles = parsed
+            .filter((entry) => entry.candidate.project === proj.path)
+            .map((entry) => ({
+                path: withinProject(proj.path, entry.candidate.path),
+                source: entry.sourceFile,
+            }));
+        const projectUnparsed = skipped
+            .filter((file) => walk.projectOf.get(file.path) === proj.path)
+            .map((file) => withinProject(proj.path, file.path));
+
+        const report = adapter.routes({ files: projectFiles, unparsed: projectUnparsed });
+        for (const r of report.routes) {
+            routes.push({
+                file: fromProject(proj.path, r.path),
+                method: r.method,
+                pattern: r.pattern,
+                line: r.line,
+            });
+        }
+        for (const o of report.omitted) {
+            omitted.push({
+                file: fromProject(proj.path, o.path),
+                line: o.line,
+                reason: o.reason,
+            });
+        }
+        if (report.withheld !== null) {
+            withheld.push({ project: proj.path, reason: report.withheld });
+        }
+    }
+
+    routes.sort(
+        (a, b) =>
+            a.file.localeCompare(b.file) ||
+            a.line - b.line ||
+            a.method.localeCompare(b.method) ||
+            a.pattern.localeCompare(b.pattern),
+    );
+    omitted.sort(
+        (a, b) =>
+            a.file.localeCompare(b.file) || a.line - b.line || a.reason.localeCompare(b.reason),
+    );
 
     if (files.length + skipped.length !== walk.found) {
         throw new Error(
@@ -170,6 +230,7 @@ export function parseSelection({ root, walk }: Selection): ParseResult {
         projects: walk.projects,
         files,
         edges,
+        routes,
         coverage: {
             files: {
                 found: walk.found,
@@ -179,6 +240,7 @@ export function parseSelection({ root, walk }: Selection): ParseResult {
                 excludedDirectories: walk.excludedDirectories,
             },
             imports: coverage,
+            routes: { omitted, withheld },
         },
         configs: resolver.configs(),
     };
