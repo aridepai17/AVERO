@@ -1,7 +1,9 @@
+import type { Role } from '../roles.ts';
+
 // The shape the parser writes. Everything built after the parser reads this,
 // so changing it means bumping SCHEMA_VERSION and updating the validator.
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 export type EdgeKind = 'import' | 're-export' | 'dynamic-import';
 
@@ -20,6 +22,10 @@ export type ParsedFile = {
     fanIn: number;
     /** Distinct files this one imports. */
     fanOut: number;
+    /** How a framework, tool, or test runner reaches this file without an import, or null. */
+    reachedBy: string | null;
+    /** Convention role assigned by the project's framework adapter, or null. */
+    role: Role | null;
 };
 
 /** The repository root, and every folder below it whose package.json a framework adapter detected. */
@@ -38,6 +44,27 @@ export type Edge = {
     /** The specifier and line of the first occurrence. */
     specifier: string;
     line: number;
+};
+
+export type Route = {
+    /** Repository-relative path of the file declaring the route. */
+    file: string;
+    method: string;
+    pattern: string;
+    line: number;
+};
+
+export type OmittedRoute = {
+    /** Repository-relative path of the file whose route was omitted. */
+    file: string;
+    line: number;
+    reason: string;
+};
+
+export type WithheldRoutes = {
+    /** Project path ("." for root) whose routes were withheld. */
+    project: string;
+    reason: string;
 };
 
 export type SkipReason =
@@ -108,6 +135,10 @@ export type Coverage = {
         /** Every failure, not a sample. */
         unresolved: UnresolvedImport[];
     };
+    routes: {
+        omitted: OmittedRoute[];
+        withheld: WithheldRoutes[];
+    };
 };
 
 export type ConfigReport = {
@@ -125,6 +156,7 @@ export type ParseResult = {
     projects: Project[];
     files: ParsedFile[];
     edges: Edge[];
+    routes: Route[];
     coverage: Coverage;
     configs: ConfigReport[];
 };
