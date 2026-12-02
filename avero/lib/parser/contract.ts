@@ -1,3 +1,4 @@
+import { ROLE_IDS, type Role } from '../roles.ts';
 import {
     EDGE_KINDS,
     SCHEMA_VERSION,
@@ -7,14 +8,17 @@ import {
     type EdgeKind,
     type ExcludedDirectory,
     type ExcludedReason,
+    type OmittedRoute,
     type ParseResult,
     type ParsedFile,
     type Project,
+    type Route,
     type SkippedFile,
     type SkipReason,
     type StatusCounts,
     type UnresolvedImport,
     type UnresolvedReason,
+    type WithheldRoutes,
 } from './types.ts';
 
 // Reading the output file back goes through here, so a file written by an older
@@ -67,6 +71,7 @@ export function validateParseResult(value: unknown): ParseResult {
         projects: array(o.projects, '$.projects', project),
         files: array(o.files, '$.files', parsedFile),
         edges: array(o.edges, '$.edges', edge),
+        routes: array(o.routes, '$.routes', route),
         coverage: coverage(o.coverage, '$.coverage'),
         configs: array(o.configs, '$.configs', configReport),
     };
@@ -85,6 +90,11 @@ export function validateParseResult(value: unknown): ParseResult {
                 `$.edges[${i}].target`,
                 `${e.target} is not a file in the output`,
             );
+        }
+    });
+    result.routes.forEach((r, i) => {
+        if (!paths.has(r.file)) {
+            throw new ContractError(`$.routes[${i}].file`, `${r.file} is not a file in the output`);
         }
     });
     if (result.projects[0]?.path !== '.') {
@@ -123,6 +133,8 @@ function parsedFile(value: unknown, at: string): ParsedFile {
         hash: string(o.hash, `${at}.hash`),
         fanIn: count(o.fanIn, `${at}.fanIn`),
         fanOut: count(o.fanOut, `${at}.fanOut`),
+        reachedBy: nullableString(o.reachedBy, `${at}.reachedBy`),
+        role: o.role === null ? null : oneOf<Role>(o.role, `${at}.role`, ROLE_IDS),
     };
 }
 
@@ -143,12 +155,23 @@ function edge(value: unknown, at: string): Edge {
     };
 }
 
+function route(value: unknown, at: string): Route {
+    const o = object(value, at);
+    return {
+        file: string(o.file, `${at}.file`),
+        method: string(o.method, `${at}.method`),
+        pattern: string(o.pattern, `${at}.pattern`),
+        line: positiveInt(o.line, `${at}.line`),
+    };
+}
+
 function coverage(value: unknown, at: string): Coverage {
     const o = object(value, at);
     const files = object(o.files, `${at}.files`);
     const imports = object(o.imports, `${at}.imports`);
     const byKind = object(imports.byKind, `${at}.imports.byKind`);
     const external = object(imports.external, `${at}.imports.external`);
+    const routes = object(o.routes, `${at}.routes`);
     return {
         files: {
             found: count(files.found, `${at}.files.found`),
@@ -187,6 +210,27 @@ function coverage(value: unknown, at: string): Coverage {
             ),
             unresolved: array(imports.unresolved, `${at}.imports.unresolved`, unresolvedImport),
         },
+        routes: {
+            omitted: array(routes.omitted, `${at}.routes.omitted`, omittedRoute),
+            withheld: array(routes.withheld, `${at}.routes.withheld`, withheldRoutes),
+        },
+    };
+}
+
+function omittedRoute(value: unknown, at: string): OmittedRoute {
+    const o = object(value, at);
+    return {
+        file: string(o.file, `${at}.file`),
+        line: positiveInt(o.line, `${at}.line`),
+        reason: string(o.reason, `${at}.reason`),
+    };
+}
+
+function withheldRoutes(value: unknown, at: string): WithheldRoutes {
+    const o = object(value, at);
+    return {
+        project: string(o.project, `${at}.project`),
+        reason: string(o.reason, `${at}.reason`),
     };
 }
 
@@ -262,6 +306,12 @@ function string(value: unknown, at: string): string {
     return value;
 }
 
+function nullableString(value: unknown, at: string): string | null {
+    if (value === null) return null;
+    if (typeof value !== 'string') throw new ContractError(at, 'expected a string or null');
+    return value;
+}
+
 function boolean(value: unknown, at: string): boolean {
     if (typeof value !== 'boolean') throw new ContractError(at, 'expected a boolean');
     return value;
@@ -270,6 +320,13 @@ function boolean(value: unknown, at: string): boolean {
 function count(value: unknown, at: string): number {
     if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
         throw new ContractError(at, 'expected a non-negative integer');
+    }
+    return value;
+}
+
+function positiveInt(value: unknown, at: string): number {
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+        throw new ContractError(at, 'expected a positive integer');
     }
     return value;
 }
