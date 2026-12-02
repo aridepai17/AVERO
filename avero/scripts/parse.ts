@@ -12,7 +12,7 @@ import type { ParseResult, StatusCounts, UnresolvedImport } from '../lib/parser/
 
 const EXAMPLES_PER_REASON = 5;
 
-function main(argv: string[]): void {
+async function main(argv: string[]): Promise<void> {
     const all = argv.includes('--all');
     const out = valueOf(argv, '--out');
     const read = valueOf(argv, '--read');
@@ -49,7 +49,7 @@ function main(argv: string[]): void {
     }
 
     const started = performance.now();
-    const result = parseRepository(directory);
+    const result = await parseRepository(directory);
     const seconds = ((performance.now() - started) / 1000).toFixed(1);
     printSummary(result, all);
     console.log(`\nParsed in ${seconds}s.`);
@@ -69,12 +69,15 @@ function main(argv: string[]): void {
 }
 
 function printSummary(result: ParseResult, all: boolean): void {
-    const { files, imports } = result.coverage;
+    const { files, imports, routes } = result.coverage;
     const modules = new Set(result.files.map((f) => f.module));
+    const classified = result.files.filter((f) => f.role !== null).length;
 
     console.log(`${result.root}\n`);
     console.log(`Projects  ${result.projects.map((p) => `${p.path} (${p.adapter})`).join(', ')}`);
-    console.log(`Files     found ${files.found}  parsed ${files.parsed}  skipped ${files.skipped}`);
+    console.log(
+        `Files     found ${files.found}  parsed ${files.parsed}  skipped ${files.skipped}  classified ${classified}`,
+    );
     for (const file of files.skippedFiles) {
         console.log(`  skipped ${file.path} — ${file.reason}: ${file.detail}`);
     }
@@ -102,6 +105,12 @@ function printSummary(result: ParseResult, all: boolean): void {
     console.log(
         `Edges     ${result.edges.length} after removing duplicates (${result.edges.filter((e) => e.typeOnly).length} type-only)`,
     );
+    console.log(
+        `Routes    ${result.routes.length} resolved${routes.omitted.length ? `, ${routes.omitted.length} omitted` : ''}${routes.withheld.length ? `, ${routes.withheld.length} withheld` : ''}`,
+    );
+    for (const w of routes.withheld) {
+        console.log(`  withheld (${w.project}): ${w.reason}`);
+    }
 
     if (imports.unresolved.length) {
         console.log(`\nUnresolved (${imports.unresolved.length})`);
@@ -143,4 +152,4 @@ function valueOf(args: string[], flag: string): string | undefined {
     return next;
 }
 
-main(process.argv.slice(2));
+await main(process.argv.slice(2));
