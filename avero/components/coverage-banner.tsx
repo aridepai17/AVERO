@@ -5,6 +5,7 @@ import type { Coverage, UnresolvedReason } from '@/lib/parser/types';
 
 const REASON_LABELS: Record<UnresolvedReason, string> = {
     'non-literal-dynamic-import': 'non-literal dynamic import',
+    'non-literal-require': 'non-literal require',
     'file-not-found': 'file not found',
     'directory-without-index': 'directory without index',
     'alias-target-not-found': 'alias target not found',
