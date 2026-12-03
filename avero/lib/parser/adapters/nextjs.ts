@@ -1,8 +1,19 @@
-import { Node, SyntaxKind, type SourceFile } from 'ts-morph';
+import {
+    Node,
+    SyntaxKind,
+    type ArrowFunction,
+    type CallExpression,
+    type Expression,
+    type FunctionDeclaration,
+    type FunctionExpression,
+    type ObjectLiteralExpression,
+    type ReturnStatement,
+    type SourceFile,
+} from 'ts-morph';
 import type { Role } from '../../roles.ts';
 import { toolConventions, toolRole } from './conventions.ts';
 import { reactRole } from './react.ts';
-import type { FrameworkAdapter, ProjectFiles, RouteReport } from './types.ts';
+import type { AdapterFile, FrameworkAdapter, ProjectFiles, RouteReport } from './types.ts';
 
 // Next.js reaches files by where they sit: app/ and pages/ routing, and a few
 // files at the project root. Either may live under src/.
@@ -50,6 +61,13 @@ const ROOT_FILES: Record<string, Convention> = {
 // The methods a route handler can export, by name.
 const HTTP_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS']);
 const CONFIG = /^next\.config\.[cm]?[jt]s$/;
+const MODULE_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'] as const;
+const TS_EXTENSION_FOR_JS: Record<string, readonly string[]> = {
+    '.js': ['.ts', '.tsx'],
+    '.jsx': ['.tsx'],
+    '.mjs': ['.mts'],
+    '.cjs': ['.cts'],
+};
 
 export const nextjsAdapter: FrameworkAdapter = {
     name: 'Next.js',
@@ -115,7 +133,7 @@ function usesServer(source: SourceFile): boolean {
 function nextRoutes({ files, unparsed }: ProjectFiles): RouteReport {
     const report: RouteReport = { routes: [], omitted: [], withheld: null };
 
-    // basePath prefixes every route, so the config has to be read before any
+    // basePath prefixes every route, so the config has to be resolved before any
     // pattern is known.
     const configs = files.filter((f) => CONFIG.test(f.path));
     const unreadConfig = unparsed.find((p) => CONFIG.test(p));
@@ -125,17 +143,22 @@ function nextRoutes({ files, unparsed }: ProjectFiles): RouteReport {
             withheld: `${unreadConfig} couldn't be parsed, so basePath is unknown`,
         };
     }
-    let basePath = '';
+    const ctx: ConfigContext = {
+        fileByPath: new Map(files.map((f) => [f.path, f])),
+        unparsedSet: new Set(unparsed),
+    };
+    let resolvedBasePath: string | null = null;
     for (const config of configs) {
-        const read = readConfig(config.source);
+        const read = readConfig(config, ctx);
         if ('withheld' in read) return { ...report, withheld: `${config.path} ${read.withheld}` };
         if (read.basePath !== null) {
-            if (basePath !== '' && basePath !== read.basePath) {
+            if (resolvedBasePath !== null && resolvedBasePath !== read.basePath) {
                 return { ...report, withheld: 'more than one next.config sets basePath' };
             }
-            basePath = read.basePath;
+            resolvedBasePath = read.basePath;
         }
     }
+    const basePath = (resolvedBasePath ?? '').replace(/\/+$/, '');
 
     for (const file of files) {
         const p = withoutSrc(file.path);
@@ -195,42 +218,894 @@ function nextRoutes({ files, unparsed }: ProjectFiles): RouteReport {
 
 type ConfigRead = { basePath: string | null } | { withheld: string };
 
-// Any property called basePath or pageExtensions, wherever it sits: the config
-// is usually an object literal, but it may be built by a function, and a
-// property anywhere in the file could be the one Next.js reads.
-function readConfig(source: SourceFile): ConfigRead {
+type ConfigContext = {
+    fileByPath: ReadonlyMap<string, AdapterFile>;
+    unparsedSet: ReadonlySet<string>;
+};
+
+// Resolves the configuration exported by next.config.* across local bindings,
+// functions, spreads, and relative project imports. Withholds whenever the
+// effective configuration cannot be determined statically.
+function readConfig(file: AdapterFile, ctx: ConfigContext): ConfigRead {
+    return resolveDefaultExport(file, ctx, new Set(), true);
+}
+
+function resolveDefaultExport(
+    file: AdapterFile,
+    ctx: ConfigContext,
+    seen: Set<string>,
+    allowMissingExport: boolean,
+): ConfigRead {
+    const visitKey = `${file.path}#default`;
+    if (seen.has(visitKey)) {
+        return { withheld: 'has a circular reference in Next.js config' };
+    }
+    const nextSeen = new Set(seen);
+    nextSeen.add(visitKey);
+
+    const targets: (() => ConfigRead)[] = [];
+
+    for (const assignment of file.source.getExportAssignments()) {
+        targets.push(() =>
+            resolveConfigExpression(assignment.getExpression(), file, ctx, nextSeen),
+        );
+    }
+
+    for (const decl of file.source.getExportDeclarations()) {
+        const moduleSpecifier = decl.getModuleSpecifierValue();
+        for (const specifier of decl.getNamedExports()) {
+            const exportedName = specifier.getAliasNode()?.getText() ?? specifier.getName();
+            if (exportedName !== 'default') continue;
+            const localName = specifier.getName();
+            if (moduleSpecifier !== undefined) {
+                targets.push(() =>
+                    resolveImportedExport(file.path, moduleSpecifier, localName, ctx, nextSeen),
+                );
+            } else {
+                targets.push(() => resolveIdentifier(localName, specifier, file, ctx, nextSeen));
+            }
+        }
+    }
+
+    const cjs = readCommonJsDefault(file, ctx, nextSeen);
+    if (cjs !== null) {
+        targets.push(() => cjs);
+    }
+
+    if (targets.length > 1) {
+        return { withheld: 'exports Next.js config more than once' };
+    }
+    const [only] = targets;
+    if (only) {
+        return only();
+    }
+
+    if (referencesCommonJsExports(file.source)) {
+        return { withheld: 'configures module.exports dynamically' };
+    }
+
+    return allowMissingExport
+        ? { basePath: null }
+        : { withheld: `exports no default binding in ${file.path}` };
+}
+
+function readCommonJsDefault(
+    file: AdapterFile,
+    ctx: ConfigContext,
+    seen: Set<string>,
+): ConfigRead | null {
+    const rootAssignments: Expression[] = [];
+    const propAssignments: { prop: string; value: Expression; topLevel: boolean }[] = [];
+    let hasUnknownMemberWrite = false;
+
+    for (const binary of file.source.getDescendantsOfKind(SyntaxKind.BinaryExpression)) {
+        const op = binary.getOperatorToken().getText();
+        if (op !== '=' && op !== '??=' && op !== '||=' && op !== '&&=') continue;
+        const left = binary.getLeft();
+        const right = binary.getRight();
+        const topLevel = binary.getParent()?.getParent() === file.source;
+
+        if (left.getText() === 'module.exports') {
+            if (op !== '=' || !topLevel) {
+                return { withheld: 'configures module.exports conditionally' };
+            }
+            rootAssignments.push(right);
+            continue;
+        }
+
+        if (Node.isPropertyAccessExpression(left)) {
+            const target = left.getExpression().getText();
+            if (target === 'module.exports' || target === 'exports') {
+                propAssignments.push({ prop: left.getName(), value: right, topLevel });
+                continue;
+            }
+        }
+
+        if (Node.isElementAccessExpression(left)) {
+            const target = left.getExpression().getText();
+            if (target === 'module.exports' || target === 'exports') {
+                hasUnknownMemberWrite = true;
+            }
+        }
+    }
+
+    if (rootAssignments.length === 0 && propAssignments.length === 0 && !hasUnknownMemberWrite) {
+        return null;
+    }
+    if (hasUnknownMemberWrite) {
+        return { withheld: 'assigns dynamic properties to module.exports' };
+    }
+    if (rootAssignments.length > 1 || (rootAssignments.length > 0 && propAssignments.length > 0)) {
+        return { withheld: 'configures module.exports more than once' };
+    }
+
+    const [rootExpr] = rootAssignments;
+    if (rootExpr) {
+        return resolveConfigExpression(rootExpr, file, ctx, seen);
+    }
+
+    if (propAssignments.some((p) => !p.topLevel)) {
+        return { withheld: 'configures exports conditionally' };
+    }
+
+    if (propAssignments.length === 1 && propAssignments[0]?.prop === 'default') {
+        return resolveConfigExpression(propAssignments[0].value, file, ctx, seen);
+    }
+
     let basePath: string | null = null;
-    for (const property of source.getDescendantsOfKind(SyntaxKind.PropertyAssignment)) {
-        const name = property.getName().replace(/^["']|["']$/g, '');
-        if (name === 'pageExtensions') {
+    for (const { prop, value } of propAssignments) {
+        if (prop === 'pageExtensions') {
             return {
                 withheld: 'sets pageExtensions, so which files are route handlers is uncertain',
             };
         }
-        if (name !== 'basePath') continue;
-        const value = property.getInitializer();
-        if (
-            !value ||
-            !(Node.isStringLiteral(value) || Node.isNoSubstitutionTemplateLiteral(value))
-        ) {
+        if (prop !== 'basePath') continue;
+        const resolved = resolveStringValue(value, file, ctx, seen);
+        if (resolved === 'withheld') {
             return { withheld: 'sets basePath to a computed value' };
         }
-        if (basePath !== null && basePath !== value.getLiteralValue()) {
+        if (basePath !== null && basePath !== resolved) {
             return { withheld: 'sets basePath more than once' };
         }
-        basePath = value.getLiteralValue();
-    }
-    for (const shorthand of source.getDescendantsOfKind(SyntaxKind.ShorthandPropertyAssignment)) {
-        if (shorthand.getName() === 'basePath') {
-            return { withheld: 'sets basePath from a variable' };
-        }
-        if (shorthand.getName() === 'pageExtensions') {
-            return {
-                withheld: 'sets pageExtensions, so which files are route handlers is uncertain',
-            };
-        }
+        basePath = resolved;
     }
     return { basePath };
+}
+
+function referencesCommonJsExports(source: SourceFile): boolean {
+    for (const id of source.getDescendantsOfKind(SyntaxKind.Identifier)) {
+        const text = id.getText();
+        if (text !== 'module' && text !== 'exports') continue;
+        const parent = id.getParent();
+        if (Node.isPropertyAccessExpression(parent) && parent.getNameNode() === id) continue;
+        return true;
+    }
+    return false;
+}
+
+function resolveNamedExport(
+    file: AdapterFile,
+    exportName: string,
+    ctx: ConfigContext,
+    seen: Set<string>,
+): ConfigRead {
+    if (exportName === 'default') {
+        return resolveDefaultExport(file, ctx, seen, false);
+    }
+
+    const visitKey = `${file.path}#export:${exportName}`;
+    if (seen.has(visitKey)) {
+        return { withheld: 'has a circular reference in Next.js config' };
+    }
+    const nextSeen = new Set(seen);
+    nextSeen.add(visitKey);
+
+    for (const stmt of file.source.getStatements()) {
+        if (Node.isVariableStatement(stmt) && stmt.hasExportKeyword()) {
+            for (const decl of stmt.getDeclarations()) {
+                if (decl.getName() !== exportName) continue;
+                if (isMutated(exportName, decl.getNameNode(), file.source)) {
+                    return { withheld: 'mutates Next.js config after declaration' };
+                }
+                const init = decl.getInitializer();
+                if (!init) {
+                    return { withheld: `leaves "${exportName}" uninitialized in Next.js config` };
+                }
+                return resolveConfigExpression(init, file, ctx, nextSeen);
+            }
+        }
+        if (Node.isFunctionDeclaration(stmt) && stmt.hasExportKeyword()) {
+            if (stmt.getName() === exportName) {
+                return resolveFunctionConfig(stmt, file, ctx, nextSeen);
+            }
+        }
+    }
+
+    for (const decl of file.source.getExportDeclarations()) {
+        const moduleSpecifier = decl.getModuleSpecifierValue();
+        for (const specifier of decl.getNamedExports()) {
+            const exportedName = specifier.getAliasNode()?.getText() ?? specifier.getName();
+            if (exportedName !== exportName) continue;
+            const localName = specifier.getName();
+            if (moduleSpecifier !== undefined) {
+                return resolveImportedExport(file.path, moduleSpecifier, localName, ctx, nextSeen);
+            }
+            return resolveIdentifier(localName, specifier, file, ctx, nextSeen);
+        }
+    }
+
+    for (const decl of file.source.getExportDeclarations()) {
+        const moduleSpecifier = decl.getModuleSpecifierValue();
+        if (moduleSpecifier && decl.isNamespaceExport() && !decl.getNamespaceExport()) {
+            const reexported = resolveImportedExport(
+                file.path,
+                moduleSpecifier,
+                exportName,
+                ctx,
+                nextSeen,
+            );
+            if (!('withheld' in reexported)) return reexported;
+        }
+    }
+
+    const cjs = readCommonJsDefault(file, ctx, nextSeen);
+    if (cjs !== null && 'withheld' in cjs) {
+        return cjs;
+    }
+
+    return { withheld: `exports no "${exportName}" binding in ${file.path}` };
+}
+
+function resolveConfigExpression(
+    rawExpr: Expression,
+    file: AdapterFile,
+    ctx: ConfigContext,
+    seen: Set<string>,
+): ConfigRead {
+    const expr = unwrapExpression(rawExpr);
+
+    if (Node.isObjectLiteralExpression(expr)) {
+        return readObjectLiteral(expr, file, ctx, seen);
+    }
+
+    if (Node.isIdentifier(expr)) {
+        return resolveIdentifier(expr.getText(), expr, file, ctx, seen);
+    }
+
+    if (Node.isArrowFunction(expr) || Node.isFunctionExpression(expr)) {
+        return resolveFunctionConfig(expr, file, ctx, seen);
+    }
+
+    if (Node.isPropertyAccessExpression(expr)) {
+        return resolvePropertyAccess(expr.getExpression(), expr.getName(), file, ctx, seen);
+    }
+
+    if (Node.isCallExpression(expr)) {
+        return resolveCallConfig(expr, file, ctx, seen);
+    }
+
+    if (Node.isConditionalExpression(expr)) {
+        return mergeAlternativeConfigs(
+            [
+                resolveConfigExpression(expr.getWhenTrue(), file, ctx, seen),
+                resolveConfigExpression(expr.getWhenFalse(), file, ctx, seen),
+            ],
+            'returns different basePath values conditionally',
+        );
+    }
+
+    if (Node.isBinaryExpression(expr)) {
+        const op = expr.getOperatorToken().getText();
+        if (op === '??' || op === '||') {
+            return mergeAlternativeConfigs(
+                [
+                    resolveConfigExpression(expr.getLeft(), file, ctx, seen),
+                    resolveConfigExpression(expr.getRight(), file, ctx, seen),
+                ],
+                'returns different basePath values conditionally',
+            );
+        }
+    }
+
+    return { withheld: 'exports an unsupported Next.js config expression' };
+}
+
+function readObjectLiteral(
+    obj: ObjectLiteralExpression,
+    file: AdapterFile,
+    ctx: ConfigContext,
+    seen: Set<string>,
+): ConfigRead {
+    let basePath: string | null = null;
+    let explicitBasePathCount = 0;
+
+    for (const prop of obj.getProperties()) {
+        if (Node.isSpreadAssignment(prop)) {
+            const spread = resolveConfigExpression(prop.getExpression(), file, ctx, seen);
+            if ('withheld' in spread) {
+                return { withheld: 'spreads an unknown object into Next.js config' };
+            }
+            if (spread.basePath !== null) {
+                basePath = spread.basePath;
+            }
+            continue;
+        }
+
+        if (Node.isShorthandPropertyAssignment(prop)) {
+            const name = prop.getName();
+            if (name === 'pageExtensions') {
+                return {
+                    withheld: 'sets pageExtensions, so which files are route handlers is uncertain',
+                };
+            }
+            if (name === 'basePath') {
+                explicitBasePathCount++;
+                if (explicitBasePathCount > 1) {
+                    return { withheld: 'sets basePath more than once' };
+                }
+                const resolved = resolveStringValue(prop.getNameNode(), file, ctx, seen);
+                if (resolved === 'withheld') {
+                    return { withheld: 'sets basePath from a variable' };
+                }
+                basePath = resolved;
+            }
+            continue;
+        }
+
+        if (Node.isPropertyAssignment(prop)) {
+            const nameNode = prop.getNameNode();
+            let name: string;
+            if (Node.isComputedPropertyName(nameNode)) {
+                const key = resolveStringValue(nameNode.getExpression(), file, ctx, seen);
+                if (key === 'withheld' || key === null) {
+                    return { withheld: 'uses a computed property in Next.js config' };
+                }
+                name = key;
+            } else {
+                name = prop.getName().replace(/^["']|["']$/g, '');
+            }
+
+            if (name === 'pageExtensions') {
+                return {
+                    withheld: 'sets pageExtensions, so which files are route handlers is uncertain',
+                };
+            }
+            if (name !== 'basePath') continue;
+
+            explicitBasePathCount++;
+            if (explicitBasePathCount > 1) {
+                return { withheld: 'sets basePath more than once' };
+            }
+            const init = prop.getInitializer();
+            if (!init) {
+                return { withheld: 'sets basePath to a computed value' };
+            }
+            const resolved = resolveStringValue(init, file, ctx, seen);
+            if (resolved === 'withheld') {
+                return { withheld: 'sets basePath to a computed value' };
+            }
+            basePath = resolved;
+            continue;
+        }
+
+        if (
+            Node.isMethodDeclaration(prop) ||
+            Node.isGetAccessorDeclaration(prop) ||
+            Node.isSetAccessorDeclaration(prop)
+        ) {
+            const name = prop.getName().replace(/^["']|["']$/g, '');
+            if (name === 'pageExtensions') {
+                return {
+                    withheld: 'sets pageExtensions, so which files are route handlers is uncertain',
+                };
+            }
+            if (name === 'basePath') {
+                return { withheld: 'sets basePath to a computed value' };
+            }
+        }
+    }
+
+    return { basePath };
+}
+
+function resolveIdentifier(
+    name: string,
+    fromNode: Node,
+    file: AdapterFile,
+    ctx: ConfigContext,
+    seen: Set<string>,
+): ConfigRead {
+    if (name === 'undefined') {
+        return { basePath: null };
+    }
+
+    const visitKey = `${file.path}#id:${name}@${fromNode.getStart()}`;
+    if (seen.has(visitKey)) {
+        return { withheld: 'has a circular reference in Next.js config' };
+    }
+    const nextSeen = new Set(seen);
+    nextSeen.add(visitKey);
+
+    // Search enclosing lexical blocks before top-level statements and imports.
+    let block = fromNode.getFirstAncestorByKind(SyntaxKind.Block);
+    while (block) {
+        const local = lookupInStatements(block.getStatements(), name, file, ctx, nextSeen);
+        if (local !== null) return local;
+        block = block.getFirstAncestorByKind(SyntaxKind.Block);
+    }
+
+    const topLevel = lookupInStatements(file.source.getStatements(), name, file, ctx, nextSeen);
+    if (topLevel !== null) return topLevel;
+
+    for (const decl of file.source.getImportDeclarations()) {
+        const moduleSpecifier = decl.getModuleSpecifierValue();
+        const defaultImport = decl.getDefaultImport();
+        if (defaultImport && defaultImport.getText() === name) {
+            return resolveImportedExport(file.path, moduleSpecifier, 'default', ctx, nextSeen);
+        }
+        for (const specifier of decl.getNamedImports()) {
+            const localName = specifier.getAliasNode()?.getText() ?? specifier.getName();
+            if (localName === name) {
+                return resolveImportedExport(
+                    file.path,
+                    moduleSpecifier,
+                    specifier.getName(),
+                    ctx,
+                    nextSeen,
+                );
+            }
+        }
+        const namespaceImport = decl.getNamespaceImport();
+        if (namespaceImport && namespaceImport.getText() === name) {
+            return resolveImportedExport(file.path, moduleSpecifier, 'default', ctx, nextSeen);
+        }
+    }
+
+    return { withheld: `references unknown identifier "${name}" in Next.js config` };
+}
+
+function lookupInStatements(
+    statements: readonly Node[],
+    name: string,
+    file: AdapterFile,
+    ctx: ConfigContext,
+    seen: Set<string>,
+): ConfigRead | null {
+    for (const stmt of statements) {
+        if (Node.isVariableStatement(stmt)) {
+            for (const decl of stmt.getDeclarations()) {
+                if (decl.getName() !== name) continue;
+                if (isMutated(name, decl.getNameNode(), file.source)) {
+                    return { withheld: 'mutates Next.js config after declaration' };
+                }
+                const init = decl.getInitializer();
+                if (!init) {
+                    return { withheld: `leaves "${name}" uninitialized in Next.js config` };
+                }
+                return resolveConfigExpression(init, file, ctx, seen);
+            }
+        }
+        if (Node.isFunctionDeclaration(stmt) && stmt.getName() === name) {
+            return resolveFunctionConfig(stmt, file, ctx, seen);
+        }
+    }
+    return null;
+}
+
+function resolvePropertyAccess(
+    targetExpr: Expression,
+    propertyName: string,
+    file: AdapterFile,
+    ctx: ConfigContext,
+    seen: Set<string>,
+): ConfigRead {
+    const target = unwrapExpression(targetExpr);
+    if (Node.isIdentifier(target)) {
+        const nsName = target.getText();
+        for (const decl of file.source.getImportDeclarations()) {
+            const ns = decl.getNamespaceImport();
+            if (ns && ns.getText() === nsName) {
+                return resolveImportedExport(
+                    file.path,
+                    decl.getModuleSpecifierValue(),
+                    propertyName,
+                    ctx,
+                    seen,
+                );
+            }
+        }
+    }
+
+    const resolvedTarget = resolveObjectNode(target, file, ctx, seen);
+    if (resolvedTarget) {
+        const prop = resolvedTarget.obj.getProperty(propertyName);
+        if (prop && Node.isPropertyAssignment(prop) && prop.getInitializer()) {
+            return resolveConfigExpression(prop.getInitializer()!, resolvedTarget.file, ctx, seen);
+        }
+    }
+
+    return { withheld: 'reads Next.js config from a dynamic property' };
+}
+
+function resolveObjectNode(
+    rawExpr: Expression,
+    file: AdapterFile,
+    ctx: ConfigContext,
+    seen: Set<string>,
+): { obj: ObjectLiteralExpression; file: AdapterFile } | null {
+    const expr = unwrapExpression(rawExpr);
+    if (Node.isObjectLiteralExpression(expr)) {
+        return { obj: expr, file };
+    }
+    if (Node.isIdentifier(expr)) {
+        const name = expr.getText();
+        for (const stmt of file.source.getStatements()) {
+            if (!Node.isVariableStatement(stmt)) continue;
+            for (const decl of stmt.getDeclarations()) {
+                if (decl.getName() !== name) continue;
+                if (isMutated(name, decl.getNameNode(), file.source)) return null;
+                const init = decl.getInitializer();
+                if (!init) return null;
+                const unwrapped = unwrapExpression(init);
+                if (Node.isObjectLiteralExpression(unwrapped)) {
+                    return { obj: unwrapped, file };
+                }
+            }
+        }
+    }
+    return null;
+}
+
+function resolveCallConfig(
+    call: CallExpression,
+    file: AdapterFile,
+    ctx: ConfigContext,
+    seen: Set<string>,
+): ConfigRead {
+    const callee = unwrapExpression(call.getExpression());
+    const args = call.getArguments();
+
+    if (Node.isIdentifier(callee) && callee.getText() === 'require') {
+        const [first] = args;
+        if (
+            args.length === 1 &&
+            first &&
+            (Node.isStringLiteral(first) || Node.isNoSubstitutionTemplateLiteral(first))
+        ) {
+            return resolveImportedExport(file.path, first.getLiteralValue(), 'default', ctx, seen);
+        }
+        return { withheld: 'loads Next.js config with a dynamic require()' };
+    }
+
+    if (
+        Node.isPropertyAccessExpression(callee) &&
+        callee.getExpression().getText() === 'Object' &&
+        callee.getName() === 'assign'
+    ) {
+        if (args.length === 0) {
+            return { withheld: 'builds Next.js config with empty Object.assign()' };
+        }
+        let basePath: string | null = null;
+        for (const arg of args) {
+            if (!Node.isExpression(arg)) {
+                return { withheld: 'builds Next.js config with spread in Object.assign()' };
+            }
+            const part = resolveConfigExpression(arg, file, ctx, seen);
+            if ('withheld' in part) {
+                return {
+                    withheld:
+                        'builds Next.js config with Object.assign(), whose settings are unknown',
+                };
+            }
+            if (part.basePath !== null) {
+                basePath = part.basePath;
+            }
+        }
+        return { basePath };
+    }
+
+    // Zero-argument local factory functions (e.g., `export default createConfig()`).
+    if (args.length === 0 && Node.isIdentifier(callee)) {
+        const fn = findLocalFunction(callee.getText(), file.source);
+        if (fn) {
+            return resolveFunctionConfig(fn, file, ctx, seen);
+        }
+    }
+
+    const calleeName = callee.getText();
+    return {
+        withheld: `builds Next.js config with ${calleeName}(), whose resulting settings are unknown`,
+    };
+}
+
+function findLocalFunction(
+    name: string,
+    source: SourceFile,
+): FunctionDeclaration | ArrowFunction | FunctionExpression | null {
+    for (const stmt of source.getStatements()) {
+        if (Node.isFunctionDeclaration(stmt) && stmt.getName() === name) {
+            return stmt;
+        }
+        if (Node.isVariableStatement(stmt)) {
+            for (const decl of stmt.getDeclarations()) {
+                if (decl.getName() !== name) continue;
+                const init = decl.getInitializer();
+                if (!init) continue;
+                const unwrapped = unwrapExpression(init);
+                if (Node.isArrowFunction(unwrapped) || Node.isFunctionExpression(unwrapped)) {
+                    return unwrapped;
+                }
+            }
+        }
+    }
+    return null;
+}
+
+function resolveFunctionConfig(
+    fn: ArrowFunction | FunctionExpression | FunctionDeclaration,
+    file: AdapterFile,
+    ctx: ConfigContext,
+    seen: Set<string>,
+): ConfigRead {
+    const body = fn.getBody();
+    if (!body) {
+        return { withheld: 'config function has no body' };
+    }
+    if (!Node.isBlock(body)) {
+        if (!Node.isExpression(body)) {
+            return { withheld: 'config function has unsupported body' };
+        }
+        return resolveConfigExpression(body, file, ctx, seen);
+    }
+
+    const returns = directReturnStatements(fn);
+    if (returns.length === 0) {
+        return { withheld: 'config function has no return value' };
+    }
+
+    const outcomes: ConfigRead[] = [];
+    for (const ret of returns) {
+        const expr = ret.getExpression();
+        if (!expr) {
+            return { withheld: 'config function returns undefined' };
+        }
+        outcomes.push(resolveConfigExpression(expr, file, ctx, seen));
+    }
+
+    return mergeAlternativeConfigs(outcomes, 'returns different basePath values conditionally');
+}
+
+function directReturnStatements(
+    fn: ArrowFunction | FunctionExpression | FunctionDeclaration,
+): ReturnStatement[] {
+    const body = fn.getBody();
+    if (!body || !Node.isBlock(body)) return [];
+    return body.getDescendantsOfKind(SyntaxKind.ReturnStatement).filter((ret) => {
+        const owner = ret.getFirstAncestor(
+            (a) =>
+                Node.isFunctionDeclaration(a) ||
+                Node.isFunctionExpression(a) ||
+                Node.isArrowFunction(a) ||
+                Node.isMethodDeclaration(a) ||
+                Node.isGetAccessorDeclaration(a),
+        );
+        return owner === fn;
+    });
+}
+
+function mergeAlternativeConfigs(
+    outcomes: readonly ConfigRead[],
+    conflictReason: string,
+): ConfigRead {
+    const [first, ...rest] = outcomes;
+    if (!first) return { withheld: conflictReason };
+    if ('withheld' in first) return first;
+    for (const next of rest) {
+        if ('withheld' in next) return next;
+        if (next.basePath !== first.basePath) {
+            return { withheld: conflictReason };
+        }
+    }
+    return first;
+}
+
+function resolveStringValue(
+    rawExpr: Expression,
+    file: AdapterFile,
+    ctx: ConfigContext,
+    seen: Set<string>,
+): string | null | 'withheld' {
+    const expr = unwrapExpression(rawExpr);
+    if (Node.isStringLiteral(expr) || Node.isNoSubstitutionTemplateLiteral(expr)) {
+        return expr.getLiteralValue();
+    }
+    if (Node.isIdentifier(expr)) {
+        const name = expr.getText();
+        if (name === 'undefined') return null;
+
+        const visitKey = `${file.path}#str:${name}@${expr.getStart()}`;
+        if (seen.has(visitKey)) return 'withheld';
+        const nextSeen = new Set(seen);
+        nextSeen.add(visitKey);
+
+        for (const stmt of file.source.getStatements()) {
+            if (!Node.isVariableStatement(stmt)) continue;
+            for (const decl of stmt.getDeclarations()) {
+                if (decl.getName() !== name) continue;
+                if (isMutated(name, decl.getNameNode(), file.source)) return 'withheld';
+                const init = decl.getInitializer();
+                if (!init) return 'withheld';
+                return resolveStringValue(init, file, ctx, nextSeen);
+            }
+        }
+
+        for (const decl of file.source.getImportDeclarations()) {
+            const moduleSpecifier = decl.getModuleSpecifierValue();
+            for (const specifier of decl.getNamedImports()) {
+                const localName = specifier.getAliasNode()?.getText() ?? specifier.getName();
+                if (localName !== name) continue;
+                const target = resolveRelativeModule(file.path, moduleSpecifier, ctx);
+                if (target.status !== 'found') return 'withheld';
+                return resolveImportedString(target.file, specifier.getName(), ctx, nextSeen);
+            }
+        }
+    }
+    return 'withheld';
+}
+
+function resolveImportedString(
+    file: AdapterFile,
+    exportName: string,
+    ctx: ConfigContext,
+    seen: Set<string>,
+): string | null | 'withheld' {
+    for (const stmt of file.source.getStatements()) {
+        if (!Node.isVariableStatement(stmt) || !stmt.hasExportKeyword()) continue;
+        for (const decl of stmt.getDeclarations()) {
+            if (decl.getName() !== exportName) continue;
+            if (isMutated(exportName, decl.getNameNode(), file.source)) return 'withheld';
+            const init = decl.getInitializer();
+            if (!init) return 'withheld';
+            return resolveStringValue(init, file, ctx, seen);
+        }
+    }
+    return 'withheld';
+}
+
+function resolveImportedExport(
+    fromPath: string,
+    specifier: string,
+    exportName: string,
+    ctx: ConfigContext,
+    seen: Set<string>,
+): ConfigRead {
+    if (!specifier.startsWith('./') && !specifier.startsWith('../')) {
+        return {
+            withheld: `imports Next.js config from "${specifier}", which cannot be resolved`,
+        };
+    }
+
+    const target = resolveRelativeModule(fromPath, specifier, ctx);
+    if (target.status === 'outside') {
+        return {
+            withheld: `imports Next.js config from "${specifier}", which is outside the project`,
+        };
+    }
+    if (target.status === 'unparsed') {
+        return {
+            withheld: `imports Next.js config from ${target.path}, which couldn't be parsed`,
+        };
+    }
+    if (target.status === 'missing') {
+        return {
+            withheld: `imports Next.js config from "${specifier}", which cannot be read`,
+        };
+    }
+
+    return resolveNamedExport(target.file, exportName, ctx, seen);
+}
+
+type ModuleResolution =
+    | { status: 'found'; file: AdapterFile }
+    | { status: 'unparsed'; path: string }
+    | { status: 'missing' }
+    | { status: 'outside' };
+
+function resolveRelativeModule(
+    fromPath: string,
+    specifier: string,
+    ctx: ConfigContext,
+): ModuleResolution {
+    const baseDir = fromPath.includes('/') ? fromPath.slice(0, fromPath.lastIndexOf('/')) : '';
+    const raw = baseDir ? `${baseDir}/${specifier}` : specifier;
+    const stack: string[] = [];
+
+    for (const segment of raw.split('/')) {
+        if (segment === '' || segment === '.') continue;
+        if (segment === '..') {
+            if (stack.length === 0) return { status: 'outside' };
+            stack.pop();
+        } else {
+            stack.push(segment);
+        }
+    }
+
+    const normalized = stack.join('/');
+    if (normalized === '') return { status: 'missing' };
+
+    const candidates: string[] = [normalized];
+    for (const [jsExt, tsExts] of Object.entries(TS_EXTENSION_FOR_JS)) {
+        if (normalized.endsWith(jsExt)) {
+            const stem = normalized.slice(0, -jsExt.length);
+            for (const tsExt of tsExts) candidates.push(`${stem}${tsExt}`);
+        }
+    }
+    for (const ext of MODULE_EXTENSIONS) {
+        candidates.push(`${normalized}${ext}`);
+    }
+    for (const ext of MODULE_EXTENSIONS) {
+        candidates.push(`${normalized}/index${ext}`);
+    }
+
+    for (const candidate of candidates) {
+        const found = ctx.fileByPath.get(candidate);
+        if (found) return { status: 'found', file: found };
+        if (ctx.unparsedSet.has(candidate)) return { status: 'unparsed', path: candidate };
+    }
+
+    return { status: 'missing' };
+}
+
+function isMutated(name: string, declarationNode: Node, source: SourceFile): boolean {
+    for (const id of source.getDescendantsOfKind(SyntaxKind.Identifier)) {
+        if (id === declarationNode || id.getText() !== name) continue;
+        let current: Node = id;
+        let parent = current.getParent();
+
+        while (
+            parent &&
+            ((Node.isPropertyAccessExpression(parent) && parent.getExpression() === current) ||
+                (Node.isElementAccessExpression(parent) && parent.getExpression() === current))
+        ) {
+            current = parent;
+            parent = current.getParent();
+        }
+
+        if (!parent) continue;
+        if (Node.isDeleteExpression(parent)) return true;
+        if (Node.isBinaryExpression(parent) && parent.getLeft() === current) {
+            const op = parent.getOperatorToken().getText();
+            if (op === '=' || op === '??=' || op === '||=' || op === '&&=') return true;
+        }
+        if (
+            current === id &&
+            Node.isCallExpression(parent) &&
+            parent.getArguments()[0] === id &&
+            (parent.getExpression().getText() === 'Object.assign' ||
+                parent.getExpression().getText() === 'Object.defineProperty' ||
+                parent.getExpression().getText() === 'Object.defineProperties')
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function unwrapExpression(expr: Expression): Expression {
+    let current = expr;
+    while (true) {
+        if (
+            Node.isParenthesizedExpression(current) ||
+            Node.isAsExpression(current) ||
+            Node.isSatisfiesExpression(current) ||
+            Node.isTypeAssertion(current) ||
+            Node.isNonNullExpression(current)
+        ) {
+            current = current.getExpression();
+            continue;
+        }
+        return current;
+    }
 }
 
 function exportedMethods(source: SourceFile): {
