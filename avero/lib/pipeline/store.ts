@@ -121,12 +121,26 @@ export async function storeResult(
         }
     }
 
-    const routes = result.routes.map((r) => ({
-        file: r.file,
-        method: r.method,
-        pattern: r.pattern,
-        line: r.line,
-    }));
+    // Deduplicate on the database unique key (file, method, pattern) before chunking.
+    const uniqueRoutes = new Map<
+        string,
+        { file: string; method: string; pattern: string; line: number }
+    >();
+    for (const r of result.routes) {
+        const key = `${r.file}\0${r.method}\0${r.pattern}`;
+        const existing = uniqueRoutes.get(key);
+        if (!existing) {
+            uniqueRoutes.set(key, {
+                file: r.file,
+                method: r.method,
+                pattern: r.pattern,
+                line: r.line,
+            });
+        } else if (r.line < existing.line) {
+            existing.line = r.line;
+        }
+    }
+    const routes = [...uniqueRoutes.values()];
 
     for (let i = 0; i < routes.length; i += ROUTE_CHUNK) {
         const { error } = await db.rpc('insert_routes', {
