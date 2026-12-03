@@ -21,9 +21,9 @@ export class SupersededError extends Error {
 }
 
 /**
-- claimedStartedAt is this run's own claim on the row. Every later write is
-- scoped to it, so a stale run that was taken over can't change the row the
-- newer run now owns.
+ * claimedStartedAt is this run's own claim on the row. Every later write is
+ * scoped to it, so a stale run that was taken over can't change the row the
+ * newer run now owns.
  */
 export type ClaimedRun = {
     analysisId: string;
@@ -62,7 +62,7 @@ export async function continueRun(db: Db, claimed: ClaimedRun): Promise<void> {
             'select',
             'Walking the repository for TypeScript and JavaScript files',
         );
-        const selection = selectFiles(workdir);
+        const selection = await selectFiles(workdir);
 
         const { candidates, skipped } = selection.walk;
         await enter(
@@ -77,7 +77,7 @@ export async function continueRun(db: Db, claimed: ClaimedRun): Promise<void> {
             db,
             claimed,
             'store',
-            `Storing ${count(result.coverage.files.found, 'file')} and ${count(result.edges.length, 'edge')}`,
+            `Storing ${count(result.coverage.files.found, 'file')}, ${count(result.edges.length, 'edge')}, and ${count(result.routes.length, 'route')}`,
         );
 
         await storeResult(

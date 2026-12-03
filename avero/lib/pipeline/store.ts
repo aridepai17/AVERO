@@ -11,6 +11,8 @@ type Db = SupabaseClient<Database>;
 // a failure part-way is caught by continueRun to mark the run failed.
 const FILE_CHUNK = 1000;
 const EDGE_CHUNK = 2000;
+const ROLE_CHUNK = 2000;
+const ROUTE_CHUNK = 2000;
 
 // The skipped-file list lives in the files table; storing it twice would let
 // the two disagree.
@@ -27,7 +29,7 @@ export async function storeResult(
     analysis: { id: string; organizationId: string; claimedStartedAt: string },
     result: ParseResult,
 ): Promise<void> {
-    // A re-run replaces what the last run stored; edges go with their files.
+    // A re-run replaces what the last run stored; edges, roles, and routes go with their files.
     // The RPC locks the analysis row and verifies started_at atomically.
     const cleared = await db.rpc('clear_analysis_files_for_run', {
         p_analysis_id: analysis.id,
@@ -51,6 +53,7 @@ export async function storeResult(
             hash: f.hash,
             fan_in: f.fanIn,
             fan_out: f.fanOut,
+            reached_by: f.reachedBy,
         })),
         ...result.coverage.files.skippedFiles.map((f) => ({
             organization_id: analysis.organizationId,
@@ -97,6 +100,59 @@ export async function storeResult(
                 throw new SupersededError(`Analysis ${analysis.id} was taken over by a newer run`);
             }
             throw new Error(`Storing edges failed: ${error.message}`);
+        }
+    }
+
+    const roles = result.files
+        .filter((f): f is typeof f & { role: NonNullable<typeof f.role> } => f.role !== null)
+        .map((f) => ({ path: f.path, role: f.role }));
+
+    for (let i = 0; i < roles.length; i += ROLE_CHUNK) {
+        const { error } = await db.rpc('insert_file_roles', {
+            p_analysis_id: analysis.id,
+            p_claimed_started_at: analysis.claimedStartedAt,
+            p_roles: roles.slice(i, i + ROLE_CHUNK),
+        });
+        if (error) {
+            if (isSupersededError(error)) {
+                throw new SupersededError(`Analysis ${analysis.id} was taken over by a newer run`);
+            }
+            throw new Error(`Storing file roles failed: ${error.message}`);
+        }
+    }
+
+    // Deduplicate on the database unique key (file, method, pattern) before chunking.
+    const uniqueRoutes = new Map<
+        string,
+        { file: string; method: string; pattern: string; line: number }
+    >();
+    for (const r of result.routes) {
+        const key = `${r.file}\0${r.method}\0${r.pattern}`;
+        const existing = uniqueRoutes.get(key);
+        if (!existing) {
+            uniqueRoutes.set(key, {
+                file: r.file,
+                method: r.method,
+                pattern: r.pattern,
+                line: r.line,
+            });
+        } else if (r.line < existing.line) {
+            existing.line = r.line;
+        }
+    }
+    const routes = [...uniqueRoutes.values()];
+
+    for (let i = 0; i < routes.length; i += ROUTE_CHUNK) {
+        const { error } = await db.rpc('insert_routes', {
+            p_analysis_id: analysis.id,
+            p_claimed_started_at: analysis.claimedStartedAt,
+            p_routes: routes.slice(i, i + ROUTE_CHUNK),
+        });
+        if (error) {
+            if (isSupersededError(error)) {
+                throw new SupersededError(`Analysis ${analysis.id} was taken over by a newer run`);
+            }
+            throw new Error(`Storing routes failed: ${error.message}`);
         }
     }
 }

@@ -1,10 +1,30 @@
 export type Json = string | number | boolean | null | { [key: string]: Json | undefined } | Json[];
 
 export type Database = {
-    // Allows to automatically instantiate createClient with right options
-    // instead of createClient<Database, { PostgrestVersion: 'XX' }>(URL, KEY)
-    __InternalSupabase: {
-        PostgrestVersion: '14.18';
+    graphql_public: {
+        Tables: {
+            [_ in never]: never;
+        };
+        Views: {
+            [_ in never]: never;
+        };
+        Functions: {
+            graphql: {
+                Args: {
+                    extensions?: Json;
+                    operationName?: string;
+                    query?: string;
+                    variables?: Json;
+                };
+                Returns: Json;
+            };
+        };
+        Enums: {
+            [_ in never]: never;
+        };
+        CompositeTypes: {
+            [_ in never]: never;
+        };
     };
     public: {
         Tables: {
@@ -77,6 +97,63 @@ export type Database = {
                     },
                 ];
             };
+            analyses_archived_duplicates: {
+                Row: {
+                    archived_at: string;
+                    commit_sha: string | null;
+                    coverage: Json | null;
+                    created_at: string;
+                    detected_projects: Json | null;
+                    error: string | null;
+                    finished_at: string | null;
+                    id: string;
+                    organization_id: string;
+                    project_id: string;
+                    schema_version: number | null;
+                    stage: Database['public']['Enums']['analysis_stage'] | null;
+                    stage_message: string | null;
+                    started_at: string | null;
+                    status: Database['public']['Enums']['analysis_status'];
+                    updated_at: string;
+                };
+                Insert: {
+                    archived_at?: string;
+                    commit_sha?: string | null;
+                    coverage?: Json | null;
+                    created_at?: string;
+                    detected_projects?: Json | null;
+                    error?: string | null;
+                    finished_at?: string | null;
+                    id?: string;
+                    organization_id: string;
+                    project_id: string;
+                    schema_version?: number | null;
+                    stage?: Database['public']['Enums']['analysis_stage'] | null;
+                    stage_message?: string | null;
+                    started_at?: string | null;
+                    status?: Database['public']['Enums']['analysis_status'];
+                    updated_at?: string;
+                };
+                Update: {
+                    archived_at?: string;
+                    commit_sha?: string | null;
+                    coverage?: Json | null;
+                    created_at?: string;
+                    detected_projects?: Json | null;
+                    error?: string | null;
+                    finished_at?: string | null;
+                    id?: string;
+                    organization_id?: string;
+                    project_id?: string;
+                    schema_version?: number | null;
+                    stage?: Database['public']['Enums']['analysis_stage'] | null;
+                    stage_message?: string | null;
+                    started_at?: string | null;
+                    status?: Database['public']['Enums']['analysis_status'];
+                    updated_at?: string;
+                };
+                Relationships: [];
+            };
             edges: {
                 Row: {
                     analysis_id: string;
@@ -141,6 +218,78 @@ export type Database = {
                         referencedColumns: ['id', 'analysis_id', 'organization_id'];
                     },
                 ];
+            };
+            edges_archived_duplicates: {
+                Row: {
+                    analysis_id: string;
+                    archived_at: string;
+                    id: string;
+                    kind: string;
+                    line: number;
+                    organization_id: string;
+                    source_file_id: string;
+                    specifier: string;
+                    target_file_id: string;
+                    type_only: boolean;
+                };
+                Insert: {
+                    analysis_id: string;
+                    archived_at?: string;
+                    id?: string;
+                    kind: string;
+                    line: number;
+                    organization_id: string;
+                    source_file_id: string;
+                    specifier: string;
+                    target_file_id: string;
+                    type_only: boolean;
+                };
+                Update: {
+                    analysis_id?: string;
+                    archived_at?: string;
+                    id?: string;
+                    kind?: string;
+                    line?: number;
+                    organization_id?: string;
+                    source_file_id?: string;
+                    specifier?: string;
+                    target_file_id?: string;
+                    type_only?: boolean;
+                };
+                Relationships: [];
+            };
+            edges_legacy_archive: {
+                Row: {
+                    analysis_id: string;
+                    archived_at: string;
+                    id: string;
+                    kind: string;
+                    organization_id: string;
+                    source_file_id: string;
+                    specifier: string;
+                    target_file_id: string;
+                };
+                Insert: {
+                    analysis_id: string;
+                    archived_at?: string;
+                    id?: string;
+                    kind: string;
+                    organization_id: string;
+                    source_file_id: string;
+                    specifier: string;
+                    target_file_id: string;
+                };
+                Update: {
+                    analysis_id?: string;
+                    archived_at?: string;
+                    id?: string;
+                    kind?: string;
+                    organization_id?: string;
+                    source_file_id?: string;
+                    specifier?: string;
+                    target_file_id?: string;
+                };
+                Relationships: [];
             };
             explanations: {
                 Row: {
@@ -235,6 +384,7 @@ export type Database = {
                     module: string | null;
                     organization_id: string;
                     path: string;
+                    reached_by: string | null;
                     skip_detail: string | null;
                     skip_reason: string | null;
                 };
@@ -249,6 +399,7 @@ export type Database = {
                     module?: string | null;
                     organization_id: string;
                     path: string;
+                    reached_by?: string | null;
                     skip_detail?: string | null;
                     skip_reason?: string | null;
                 };
@@ -263,6 +414,7 @@ export type Database = {
                     module?: string | null;
                     organization_id?: string;
                     path?: string;
+                    reached_by?: string | null;
                     skip_detail?: string | null;
                     skip_reason?: string | null;
                 };
@@ -282,6 +434,54 @@ export type Database = {
                         referencedColumns: ['id'];
                     },
                 ];
+            };
+            files_archived_duplicates: {
+                Row: {
+                    analysis_id: string;
+                    archived_at: string;
+                    bytes: number | null;
+                    fan_in: number | null;
+                    fan_out: number | null;
+                    hash: string | null;
+                    id: string;
+                    lines: number | null;
+                    module: string | null;
+                    organization_id: string;
+                    path: string;
+                    skip_detail: string | null;
+                    skip_reason: string | null;
+                };
+                Insert: {
+                    analysis_id: string;
+                    archived_at?: string;
+                    bytes?: number | null;
+                    fan_in?: number | null;
+                    fan_out?: number | null;
+                    hash?: string | null;
+                    id?: string;
+                    lines?: number | null;
+                    module?: string | null;
+                    organization_id: string;
+                    path: string;
+                    skip_detail?: string | null;
+                    skip_reason?: string | null;
+                };
+                Update: {
+                    analysis_id?: string;
+                    archived_at?: string;
+                    bytes?: number | null;
+                    fan_in?: number | null;
+                    fan_out?: number | null;
+                    hash?: string | null;
+                    id?: string;
+                    lines?: number | null;
+                    module?: string | null;
+                    organization_id?: string;
+                    path?: string;
+                    skip_detail?: string | null;
+                    skip_reason?: string | null;
+                };
+                Relationships: [];
             };
             insights: {
                 Row: {
@@ -322,15 +522,30 @@ export type Database = {
                     },
                 ];
             };
-            keep_alive: {
+            insights_archived_duplicates: {
                 Row: {
-                    id: number;
+                    analysis_id: string;
+                    archived_at: string;
+                    body: string;
+                    created_at: string;
+                    id: string;
+                    organization_id: string;
                 };
                 Insert: {
-                    id?: number;
+                    analysis_id: string;
+                    archived_at?: string;
+                    body: string;
+                    created_at?: string;
+                    id?: string;
+                    organization_id: string;
                 };
                 Update: {
-                    id?: number;
+                    analysis_id?: string;
+                    archived_at?: string;
+                    body?: string;
+                    created_at?: string;
+                    id?: string;
+                    organization_id?: string;
                 };
                 Relationships: [];
             };
@@ -389,6 +604,7 @@ export type Database = {
                     analysis_id: string;
                     file_id: string;
                     id: string;
+                    line: number;
                     method: string;
                     organization_id: string;
                     path: string;
@@ -397,6 +613,7 @@ export type Database = {
                     analysis_id: string;
                     file_id: string;
                     id?: string;
+                    line: number;
                     method: string;
                     organization_id: string;
                     path: string;
@@ -405,6 +622,7 @@ export type Database = {
                     analysis_id?: string;
                     file_id?: string;
                     id?: string;
+                    line?: number;
                     method?: string;
                     organization_id?: string;
                     path?: string;
@@ -433,28 +651,52 @@ export type Database = {
                     },
                 ];
             };
+            routes_archived_duplicates: {
+                Row: {
+                    analysis_id: string;
+                    archived_at: string;
+                    file_id: string;
+                    id: string;
+                    method: string;
+                    organization_id: string;
+                    path: string;
+                };
+                Insert: {
+                    analysis_id: string;
+                    archived_at?: string;
+                    file_id: string;
+                    id?: string;
+                    method: string;
+                    organization_id: string;
+                    path: string;
+                };
+                Update: {
+                    analysis_id?: string;
+                    archived_at?: string;
+                    file_id?: string;
+                    id?: string;
+                    method?: string;
+                    organization_id?: string;
+                    path?: string;
+                };
+                Relationships: [];
+            };
         };
         Views: {
             [_ in never]: never;
         };
         Functions: {
             claim_analysis: {
-                Args: {
-                    p_analysis_id: string;
-                    p_stale_before: string;
-                };
+                Args: { p_analysis_id: string; p_stale_before: string };
                 Returns: {
                     organization_id: string;
-                    started_at: string;
-                    repo_owner: string;
                     repo_name: string;
+                    repo_owner: string;
+                    started_at: string;
                 }[];
             };
             clear_analysis_files_for_run: {
-                Args: {
-                    p_analysis_id: string;
-                    p_claimed_started_at: string;
-                };
+                Args: { p_analysis_id: string; p_claimed_started_at: string };
                 Returns: undefined;
             };
             insert_analysis_files_for_run: {
@@ -470,6 +712,22 @@ export type Database = {
                     p_analysis_id: string;
                     p_claimed_started_at: string;
                     p_edges: Json;
+                };
+                Returns: number;
+            };
+            insert_file_roles: {
+                Args: {
+                    p_analysis_id: string;
+                    p_claimed_started_at: string;
+                    p_roles: Json;
+                };
+                Returns: number;
+            };
+            insert_routes: {
+                Args: {
+                    p_analysis_id: string;
+                    p_claimed_started_at: string;
+                    p_routes: Json;
                 };
                 Returns: number;
             };
@@ -598,6 +856,9 @@ export type CompositeTypes<
       : never;
 
 export const Constants = {
+    graphql_public: {
+        Enums: {},
+    },
     public: {
         Enums: {
             analysis_stage: ['fetch', 'select', 'parse', 'store'],

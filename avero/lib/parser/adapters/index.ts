@@ -1,13 +1,20 @@
 import { fallbackAdapter } from './fallback.ts';
+import { nestjsAdapter } from './nestjs.ts';
+import { nextjsAdapter } from './nextjs.ts';
+import { reactAdapter } from './react.ts';
 import type { FrameworkAdapter, ProjectInfo } from './types.ts';
 
-// Only the fallback adapter is registered in Phase 3. Framework-specific
-// adapters are added in later phases while keeping the fallback last.
-const ADAPTERS: readonly FrameworkAdapter[] = [fallbackAdapter];
+// Specific frameworks before general ones: a Next.js project also depends on
+// react, so Next.js must be tried first.
+const ADAPTERS: readonly FrameworkAdapter[] = [
+    nextjsAdapter,
+    nestjsAdapter,
+    reactAdapter,
+    fallbackAdapter,
+];
 
-export function selectAdapter(project: ProjectInfo): FrameworkAdapter {
+export function pickAdapter(project: ProjectInfo): FrameworkAdapter {
     return ADAPTERS.find((adapter) => adapter.detect(project)) ?? fallbackAdapter;
 }
 
-export { fallbackAdapter };
-export type { FrameworkAdapter, ProjectInfo };
+export * from './types.ts';

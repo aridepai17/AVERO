@@ -1,16 +1,8 @@
 import { createHash } from 'node:crypto';
-import {
-    closeSync,
-    fstatSync,
-    openSync,
-    readdirSync,
-    readFileSync,
-    readSync,
-    statSync,
-} from 'node:fs';
+import { open, readdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fallbackAdapter } from './adapters/fallback.ts';
-import { selectAdapter, type FrameworkAdapter } from './adapters/index.ts';
+import { pickAdapter, type FrameworkAdapter } from './adapters/index.ts';
 import type { ExcludedDirectory, Project, SkippedFile } from './types.ts';
 
 export const CODE_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
@@ -19,6 +11,7 @@ const DECLARATION = /\.d\.(ts|mts|cts)$|\.d\.[^/.]+\.ts$/;
 // Generated bundles and vendored blobs run past this; hand-written modules don't.
 // A file over it is skipped and counted, never partially read.
 export const MAX_FILE_BYTES = 1024 * 1024;
+const READ_CONCURRENCY = 24;
 
 export type CandidateFile = {
     path: string;
@@ -28,7 +21,7 @@ export type CandidateFile = {
     bytes: number;
     lines: number;
     hash: string;
-    /** Path of the project the file belongs to. */
+    /** Path of the project the file belongs to ("." for the repository root). */
     project: string;
 };
 
@@ -49,9 +42,20 @@ export type WalkResult = {
 
 type CurrentProject = { path: string; adapter: FrameworkAdapter };
 
+type PendingRead = {
+    absolutePath: string;
+    relativePath: string;
+    project: string;
+};
+
 // Paths handed to an adapter are relative to its project.
 export function withinProject(project: string, relativePath: string): string {
     return project === '.' ? relativePath : relativePath.slice(project.length + 1);
+}
+
+// Converts a project-relative path returned by an adapter back to repository-relative.
+export function fromProject(project: string, projectRelativePath: string): string {
+    return project === '.' ? projectRelativePath : `${project}/${projectRelativePath}`;
 }
 
 export function toPosix(p: string): string {
@@ -85,7 +89,7 @@ function genericExclusion(name: string): string | null {
     return null;
 }
 
-export function walkRepository(root: string): WalkResult {
+export async function walkRepository(root: string): Promise<WalkResult> {
     const result: WalkResult = {
         candidates: [],
         skipped: [],
@@ -96,14 +100,14 @@ export function walkRepository(root: string): WalkResult {
         adapters: new Map(),
         projectOf: new Map(),
     };
+    const pendingReads: PendingRead[] = [];
 
     const within = (project: CurrentProject, relativePath: string) =>
         withinProject(project.path, relativePath);
 
-    const visit = (absoluteDir: string, parent: CurrentProject | null): void => {
-        const entries = readdirSync(absoluteDir, { withFileTypes: true }).sort((a, b) =>
-            a.name.localeCompare(b.name),
-        );
+    const visit = async (absoluteDir: string, parent: CurrentProject | null): Promise<void> => {
+        const rawEntries = await readdir(absoluteDir, { withFileTypes: true });
+        const entries = rawEntries.sort((a, b) => a.name.localeCompare(b.name));
 
         // The root is always a project. Below it, a package.json starts one only
         // when a framework is detected there; otherwise the folder stays in its
@@ -111,9 +115,9 @@ export function walkRepository(root: string): WalkResult {
         let project = parent;
         const manifest = entries.find((entry) => entry.isFile() && entry.name === 'package.json');
         if (!parent || manifest) {
-            const pkg = manifest ? readPackage(path.join(absoluteDir, manifest.name)) : null;
+            const pkg = manifest ? await readPackage(path.join(absoluteDir, manifest.name)) : null;
             if (pkg?.name) result.workspacePackages.add(pkg.name);
-            const adapter = selectAdapter({
+            const adapter = pickAdapter({
                 dir: absoluteDir,
                 dependencies: pkg?.dependencies ?? new Set(),
             });
@@ -137,13 +141,13 @@ export function walkRepository(root: string): WalkResult {
                     result.excludedDirectories.push({ path: relativePath, reason });
                     continue;
                 }
-                visit(absolutePath, project);
+                await visit(absolutePath, project);
                 continue;
             }
 
             if (entry.isSymbolicLink()) {
                 // Following links can leave the repository or loop; neither is walked.
-                const target = safeStat(absolutePath);
+                const target = await safeStat(absolutePath);
                 if (target === 'directory') {
                     result.excludedDirectories.push({
                         path: relativePath,
@@ -174,29 +178,37 @@ export function walkRepository(root: string): WalkResult {
                 continue;
             }
 
-            const candidate = readCandidate(absolutePath, relativePath, project.path);
-            if ('reason' in candidate) result.skipped.push(candidate);
-            else result.candidates.push(candidate);
+            pendingReads.push({ absolutePath, relativePath, project: project.path });
         }
     };
 
-    visit(root, null);
+    await visit(root, null);
+
+    const outcomes = await mapWithConcurrency(pendingReads, READ_CONCURRENCY, readCandidate);
+    for (const outcome of outcomes) {
+        if ('reason' in outcome) result.skipped.push(outcome);
+        else result.candidates.push(outcome);
+    }
+
     return result;
 }
 
-function safeStat(absolutePath: string): 'directory' | 'file' | 'missing' {
-    const stat = statSync(absolutePath, { throwIfNoEntry: false });
-    if (!stat) return 'missing';
-    return stat.isDirectory() ? 'directory' : 'file';
+async function safeStat(absolutePath: string): Promise<'directory' | 'file' | 'missing'> {
+    try {
+        const s = await stat(absolutePath);
+        return s.isDirectory() ? 'directory' : 'file';
+    } catch {
+        return 'missing';
+    }
 }
 
-function readPackage(absolutePath: string): {
+async function readPackage(absolutePath: string): Promise<{
     name: string | null;
     dependencies: Set<string>;
-} | null {
+} | null> {
     let parsed: unknown;
     try {
-        parsed = JSON.parse(readFileSync(absolutePath, 'utf8'));
+        parsed = JSON.parse(await readFile(absolutePath, 'utf8'));
     } catch {
         // An unreadable package.json declares nothing; it isn't a code file, so it isn't counted.
         return null;
@@ -213,28 +225,28 @@ function readPackage(absolutePath: string): {
     return { name, dependencies };
 }
 
-function readCandidate(
-    absolutePath: string,
-    relativePath: string,
-    project: string,
-): CandidateFile | SkippedFile {
+async function readCandidate({
+    absolutePath,
+    relativePath,
+    project,
+}: PendingRead): Promise<CandidateFile | SkippedFile> {
     let buffer: Buffer;
     try {
-        const fd = openSync(absolutePath, 'r');
+        const fh = await open(absolutePath, 'r');
         try {
-            const stat = fstatSync(fd);
-            if (!stat.isFile()) {
+            const fileStat = await fh.stat();
+            if (!fileStat.isFile()) {
                 return {
                     path: relativePath,
                     reason: 'unreadable',
                     detail: 'not a regular file',
                 };
             }
-            if (stat.size > MAX_FILE_BYTES) {
+            if (fileStat.size > MAX_FILE_BYTES) {
                 return {
                     path: relativePath,
                     reason: 'too-large',
-                    detail: `${stat.size} bytes, limit ${MAX_FILE_BYTES}`,
+                    detail: `${fileStat.size} bytes, limit ${MAX_FILE_BYTES}`,
                 };
             }
 
@@ -242,7 +254,7 @@ function readCandidate(
             const scratch = Buffer.allocUnsafe(cap);
             let offset = 0;
             while (offset < cap) {
-                const bytesRead = readSync(fd, scratch, offset, cap - offset, null);
+                const { bytesRead } = await fh.read(scratch, offset, cap - offset, null);
                 if (bytesRead === 0) break;
                 offset += bytesRead;
             }
@@ -255,7 +267,7 @@ function readCandidate(
             }
             buffer = scratch.subarray(0, offset);
         } finally {
-            closeSync(fd);
+            await fh.close();
         }
     } catch (error) {
         return {
@@ -279,4 +291,27 @@ function readCandidate(
         hash: createHash('sha256').update(buffer).digest('hex'),
         project,
     };
+}
+
+async function mapWithConcurrency<T, R>(
+    items: readonly T[],
+    limit: number,
+    fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+    const results = new Array<R>(items.length);
+    let cursor = 0;
+
+    async function worker(): Promise<void> {
+        while (cursor < items.length) {
+            const index = cursor++;
+            const item = items[index];
+            if (item !== undefined) {
+                results[index] = await fn(item);
+            }
+        }
+    }
+
+    const workerCount = Math.min(limit, items.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    return results;
 }

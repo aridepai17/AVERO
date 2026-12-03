@@ -22,7 +22,7 @@ export async function loadStoredAnalysis(
         db
             .from('files')
             .select(
-                'id, path, module, lines, bytes, hash, fan_in, fan_out, skip_reason, skip_detail',
+                'id, path, module, lines, bytes, hash, fan_in, fan_out, reached_by, skip_reason, skip_detail, file_roles(role, source)',
             )
             .eq('analysis_id', analysis.id)
             .order('id')
@@ -32,6 +32,14 @@ export async function loadStoredAnalysis(
         db
             .from('edges')
             .select('source_file_id, target_file_id, kind, type_only, specifier, line')
+            .eq('analysis_id', analysis.id)
+            .order('id')
+            .range(from, to),
+    );
+    const routes = await readAll((from, to) =>
+        db
+            .from('routes')
+            .select('file_id, method, path, line')
             .eq('analysis_id', analysis.id)
             .order('id')
             .range(from, to),
@@ -59,6 +67,8 @@ export async function loadStoredAnalysis(
                 hash: f.hash,
                 fanIn: f.fan_in,
                 fanOut: f.fan_out,
+                reachedBy: f.reached_by,
+                role: f.file_roles.find((r) => r.source === 'convention')?.role ?? null,
             }))
             .sort((a, b) => a.path.localeCompare(b.path)),
         edges: edges.map((e) => ({
@@ -69,6 +79,20 @@ export async function loadStoredAnalysis(
             specifier: e.specifier,
             line: e.line,
         })),
+        routes: routes
+            .map((r) => ({
+                file: pathOf.get(r.file_id) ?? '',
+                method: r.method,
+                pattern: r.path,
+                line: r.line,
+            }))
+            .sort(
+                (a, b) =>
+                    a.file.localeCompare(b.file) ||
+                    a.line - b.line ||
+                    a.method.localeCompare(b.method) ||
+                    a.pattern.localeCompare(b.pattern),
+            ),
         coverage: {
             ...coverage,
             files: {
