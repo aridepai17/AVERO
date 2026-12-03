@@ -22,7 +22,7 @@ export async function loadStoredAnalysis(
         db
             .from('files')
             .select(
-                'id, path, module, lines, bytes, hash, fan_in, fan_out, reached_by, skip_reason, skip_detail, file_roles(role, source)',
+                'id, path, module, lines, bytes, hash, fan_in, fan_out, reached_by, exports, skip_reason, skip_detail, file_roles(role, source)',
             )
             .eq('analysis_id', analysis.id)
             .order('id')
@@ -69,6 +69,7 @@ export async function loadStoredAnalysis(
                 fanOut: f.fan_out,
                 reachedBy: f.reached_by,
                 role: f.file_roles.find((r) => r.source === 'convention')?.role ?? null,
+                exports: f.exports,
             }))
             .sort((a, b) => a.path.localeCompare(b.path)),
         edges: edges.map((e) => ({
