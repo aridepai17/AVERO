@@ -1,4 +1,11 @@
-import { Node, SyntaxKind, type Decorator, type Expression, type SourceFile } from 'ts-morph';
+import {
+    Node,
+    SyntaxKind,
+    type Decorator,
+    type Expression,
+    type Identifier,
+    type SourceFile,
+} from 'ts-morph';
 import type { Role } from '../../roles.ts';
 import { toolConventions, toolRole } from './conventions.ts';
 import type { FrameworkAdapter, ProjectFiles, RouteReport } from './types.ts';
@@ -84,7 +91,7 @@ function nestRoutes({ files, unparsed }: ProjectFiles): RouteReport {
                 });
             }
         }
-        if ([...importsFrom(source, '@nestjs/core').values()].includes('RouterModule')) {
+        if (usesRouterModule(source)) {
             return withhold(`${path} uses RouterModule, which prefixes whole modules`);
         }
     }
@@ -105,6 +112,8 @@ function nestRoutes({ files, unparsed }: ProjectFiles): RouteReport {
         }
         prefix = only.value;
     }
+
+    const seenRoutes = new Set<string>();
 
     for (const { path, source } of files) {
         const common = importsFrom(source, '@nestjs/common');
@@ -139,10 +148,14 @@ function nestRoutes({ files, unparsed }: ProjectFiles): RouteReport {
                     }
                     for (const base of bases) {
                         for (const tail of own) {
+                            const pattern = joinPath([prefix, base, tail]);
+                            const key = `${path}\0${verb}\0${pattern}`;
+                            if (seenRoutes.has(key)) continue;
+                            seenRoutes.add(key);
                             report.routes.push({
                                 path,
                                 method: verb,
-                                pattern: joinPath([prefix, base, tail]),
+                                pattern,
                                 line,
                             });
                         }
@@ -154,22 +167,183 @@ function nestRoutes({ files, unparsed }: ProjectFiles): RouteReport {
     return report;
 }
 
+/**
+ * True when the file imports RouterModule from @nestjs/core (named, namespace,
+ * default, re-exported, or required), or accesses a @nestjs/core namespace in a
+ * way that cannot be statically resolved away from RouterModule.
+ */
+function usesRouterModule(source: SourceFile): boolean {
+    if ([...importsFrom(source, '@nestjs/core').values()].includes('RouterModule')) {
+        return true;
+    }
+
+    for (const declaration of source.getImportDeclarations()) {
+        if (declaration.isTypeOnly() || declaration.getModuleSpecifierValue() !== '@nestjs/core') {
+            continue;
+        }
+        const namespaceImport = declaration.getNamespaceImport();
+        if (namespaceImport && isRouterModuleBinding(source, namespaceImport)) {
+            return true;
+        }
+        const defaultImport = declaration.getDefaultImport();
+        if (defaultImport && isRouterModuleBinding(source, defaultImport)) {
+            return true;
+        }
+    }
+
+    for (const declaration of source.getExportDeclarations()) {
+        if (declaration.isTypeOnly() || declaration.getModuleSpecifierValue() !== '@nestjs/core') {
+            continue;
+        }
+        if (declaration.isNamespaceExport()) return true;
+        for (const specifier of declaration.getNamedExports()) {
+            if (!specifier.isTypeOnly() && specifier.getName() === 'RouterModule') {
+                return true;
+            }
+        }
+    }
+
+    for (const call of source.getDescendantsOfKind(SyntaxKind.CallExpression)) {
+        const callee = call.getExpression();
+        if (!Node.isIdentifier(callee) || callee.getText() !== 'require') continue;
+        const [first] = call.getArguments();
+        if (!first || literalString(first) !== '@nestjs/core') continue;
+        if (isRouterModuleExpression(source, call)) return true;
+    }
+
+    return false;
+}
+
+function isRouterModuleBinding(source: SourceFile, declarationId: Identifier): boolean {
+    const name = declarationId.getText();
+    for (const id of source.getDescendantsOfKind(SyntaxKind.Identifier)) {
+        if (id === declarationId || id.getText() !== name) continue;
+        const parent = id.getParent();
+        if (Node.isPropertyAccessExpression(parent) && parent.getNameNode() === id) continue;
+        if (isRouterModuleExpression(source, id)) return true;
+    }
+    return false;
+}
+
+function isRouterModuleExpression(source: SourceFile, expr: Expression): boolean {
+    let current: Expression = expr;
+    while (
+        current.getParent() &&
+        (Node.isParenthesizedExpression(current.getParent()) ||
+            Node.isAsExpression(current.getParent()) ||
+            Node.isSatisfiesExpression(current.getParent()) ||
+            Node.isTypeAssertion(current.getParent()) ||
+            Node.isNonNullExpression(current.getParent()))
+    ) {
+        current = current.getParent() as Expression;
+    }
+
+    const parent = current.getParent();
+    if (!parent) return true;
+    if (Node.isTypeQuery(parent)) return false;
+
+    if (Node.isPropertyAccessExpression(parent) && parent.getExpression() === current) {
+        return parent.getName() === 'RouterModule';
+    }
+
+    if (Node.isElementAccessExpression(parent) && parent.getExpression() === current) {
+        const arg = parent.getArgumentExpression();
+        if (!arg) return true;
+        const key = literalString(arg);
+        return key === null || key === 'RouterModule';
+    }
+
+    if (Node.isVariableDeclaration(parent) && parent.getInitializer() === current) {
+        const nameNode = parent.getNameNode();
+        if (Node.isObjectBindingPattern(nameNode)) {
+            for (const element of nameNode.getElements()) {
+                if (element.getDotDotDotToken()) return true;
+                const propName = element.getPropertyNameNode();
+                if (!propName) {
+                    if (element.getName() === 'RouterModule') return true;
+                } else if (Node.isIdentifier(propName)) {
+                    if (propName.getText() === 'RouterModule') return true;
+                } else if (Node.isStringLiteral(propName)) {
+                    if (propName.getLiteralValue() === 'RouterModule') return true;
+                } else {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return true;
+    }
+
+    // Any unresolved usage (passing the namespace object around, exporting it,
+    // spreading it, etc.) prevents ruling out RouterModule statically.
+    return true;
+}
+
 /** The paths @Controller() puts in front of its methods, or why they aren't known. */
 function controllerPaths(decorator: Decorator): string[] | string {
     const [argument] = decorator.getArguments();
     if (argument && Node.isObjectLiteralExpression(argument)) {
-        if (argument.getProperty('version')) {
-            return '@Controller() sets a version, which changes the path';
+        let paths: string[] = [''];
+        for (const prop of argument.getProperties()) {
+            if (Node.isSpreadAssignment(prop)) {
+                return "@Controller() spreads options, so its path isn't known";
+            }
+            if (Node.isShorthandPropertyAssignment(prop)) {
+                const name = prop.getName();
+                if (name === 'version') {
+                    return '@Controller() sets a version, which changes the path';
+                }
+                if (name === 'path') {
+                    return "@Controller() is given a path that isn't a string literal";
+                }
+                continue;
+            }
+            if (Node.isPropertyAssignment(prop)) {
+                const nameNode = prop.getNameNode();
+                let name: string;
+                if (Node.isComputedPropertyName(nameNode)) {
+                    const key = literalString(nameNode.getExpression());
+                    if (key === null) {
+                        return "@Controller() uses computed options, so its path isn't known";
+                    }
+                    name = key;
+                } else {
+                    name = prop.getName().replace(/^["']|["']$/g, '');
+                }
+
+                if (name === 'version') {
+                    return '@Controller() sets a version, which changes the path';
+                }
+                if (name !== 'path') continue;
+
+                const resolved = pathArgument(prop.getInitializer());
+                if (resolved === null) {
+                    return "@Controller() is given a path that isn't a string literal";
+                }
+                paths = resolved;
+                continue;
+            }
+            if (
+                Node.isMethodDeclaration(prop) ||
+                Node.isGetAccessorDeclaration(prop) ||
+                Node.isSetAccessorDeclaration(prop)
+            ) {
+                const nameNode = prop.getNameNode();
+                const name = Node.isComputedPropertyName(nameNode)
+                    ? literalString(nameNode.getExpression())
+                    : prop.getName().replace(/^["']|["']$/g, '');
+                if (name === null) {
+                    return "@Controller() uses computed options, so its path isn't known";
+                }
+                if (name === 'version') {
+                    return '@Controller() sets a version, which changes the path';
+                }
+                if (name === 'path') {
+                    return "@Controller() is given a path that isn't a string literal";
+                }
+            }
         }
-        const path = argument.getProperty('path');
-        if (!path) return [''];
-        if (!Node.isPropertyAssignment(path)) {
-            return "@Controller() is given a path that isn't a string literal";
-        }
-        return (
-            pathArgument(path.getInitializer()) ??
-            "@Controller() is given a path that isn't a string literal"
-        );
+        return paths;
     }
     return pathArgument(argument) ?? "@Controller() is given a path that isn't a string literal";
 }
