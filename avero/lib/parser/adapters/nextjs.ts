@@ -1,11 +1,13 @@
 import {
     Node,
     SyntaxKind,
+    VariableDeclarationKind,
     type ArrowFunction,
     type CallExpression,
     type Expression,
     type FunctionDeclaration,
     type FunctionExpression,
+    type Identifier,
     type ObjectLiteralExpression,
     type ReturnStatement,
     type SourceFile,
@@ -68,6 +70,24 @@ const TS_EXTENSION_FOR_JS: Record<string, readonly string[]> = {
     '.mjs': ['.mts'],
     '.cjs': ['.cts'],
 };
+const ASSIGNMENT_OPERATORS = new Set([
+    '=',
+    '+=',
+    '-=',
+    '*=',
+    '/=',
+    '%=',
+    '**=',
+    '<<=',
+    '>>=',
+    '>>>=',
+    '&=',
+    '^=',
+    '|=',
+    '&&=',
+    '||=',
+    '??=',
+]);
 
 export const nextjsAdapter: FrameworkAdapter = {
     name: 'Next.js',
@@ -806,7 +826,7 @@ function resolveCallConfig(
 
     // Zero-argument local factory functions (e.g., `export default createConfig()`).
     if (args.length === 0 && Node.isIdentifier(callee)) {
-        const fn = findLocalFunction(callee.getText(), file.source);
+        const fn = findLocalFunction(callee.getText(), call, file.source);
         if (fn) {
             return resolveFunctionConfig(fn, file, ctx, seen);
         }
@@ -820,9 +840,23 @@ function resolveCallConfig(
 
 function findLocalFunction(
     name: string,
+    fromNode: Node,
     source: SourceFile,
 ): FunctionDeclaration | ArrowFunction | FunctionExpression | null {
-    for (const stmt of source.getStatements()) {
+    let block = fromNode.getFirstAncestorByKind(SyntaxKind.Block);
+    while (block) {
+        const local = lookupFunctionInStatements(block.getStatements(), name);
+        if (local) return local;
+        block = block.getFirstAncestorByKind(SyntaxKind.Block);
+    }
+    return lookupFunctionInStatements(source.getStatements(), name);
+}
+
+function lookupFunctionInStatements(
+    statements: readonly Node[],
+    name: string,
+): FunctionDeclaration | ArrowFunction | FunctionExpression | null {
+    for (const stmt of statements) {
         if (Node.isFunctionDeclaration(stmt) && stmt.getName() === name) {
             return stmt;
         }
@@ -847,6 +881,13 @@ function resolveFunctionConfig(
     ctx: ConfigContext,
     seen: Set<string>,
 ): ConfigRead {
+    const visitKey = `${file.path}#fn:${fn.getStart()}`;
+    if (seen.has(visitKey)) {
+        return { withheld: 'has a circular function call in Next.js config' };
+    }
+    const nextSeen = new Set(seen);
+    nextSeen.add(visitKey);
+
     const body = fn.getBody();
     if (!body) {
         return { withheld: 'config function has no body' };
@@ -855,7 +896,7 @@ function resolveFunctionConfig(
         if (!Node.isExpression(body)) {
             return { withheld: 'config function has unsupported body' };
         }
-        return resolveConfigExpression(body, file, ctx, seen);
+        return resolveConfigExpression(body, file, ctx, nextSeen);
     }
 
     const returns = directReturnStatements(fn);
@@ -869,7 +910,7 @@ function resolveFunctionConfig(
         if (!expr) {
             return { withheld: 'config function returns undefined' };
         }
-        outcomes.push(resolveConfigExpression(expr, file, ctx, seen));
+        outcomes.push(resolveConfigExpression(expr, file, ctx, nextSeen));
     }
 
     return mergeAlternativeConfigs(outcomes, 'returns different basePath values conditionally');
@@ -1057,25 +1098,41 @@ function resolveRelativeModule(
 }
 
 function isMutated(name: string, declarationNode: Node, source: SourceFile): boolean {
+    const declSymbol = declarationNode.getSymbol();
+
     for (const id of source.getDescendantsOfKind(SyntaxKind.Identifier)) {
         if (id === declarationNode || id.getText() !== name) continue;
+        if (declSymbol) {
+            if (id.getSymbol() !== declSymbol) continue;
+        } else if (!refersToDeclaration(id, declarationNode, name)) {
+            continue;
+        }
+
         let current: Node = id;
         let parent = current.getParent();
 
-        while (
-            parent &&
-            ((Node.isPropertyAccessExpression(parent) && parent.getExpression() === current) ||
-                (Node.isElementAccessExpression(parent) && parent.getExpression() === current))
-        ) {
-            current = parent;
-            parent = current.getParent();
+        while (parent) {
+            if (
+                (Node.isPropertyAccessExpression(parent) && parent.getExpression() === current) ||
+                (Node.isElementAccessExpression(parent) && parent.getExpression() === current) ||
+                Node.isParenthesizedExpression(parent) ||
+                Node.isAsExpression(parent) ||
+                Node.isSatisfiesExpression(parent) ||
+                Node.isTypeAssertion(parent) ||
+                Node.isNonNullExpression(parent)
+            ) {
+                current = parent;
+                parent = current.getParent();
+                continue;
+            }
+            break;
         }
 
         if (!parent) continue;
         if (Node.isDeleteExpression(parent)) return true;
         if (Node.isBinaryExpression(parent) && parent.getLeft() === current) {
             const op = parent.getOperatorToken().getText();
-            if (op === '=' || op === '??=' || op === '||=' || op === '&&=') return true;
+            if (ASSIGNMENT_OPERATORS.has(op)) return true;
         }
         if (
             current === id &&
@@ -1086,6 +1143,171 @@ function isMutated(name: string, declarationNode: Node, source: SourceFile): boo
                 parent.getExpression().getText() === 'Object.defineProperties')
         ) {
             return true;
+        }
+    }
+    return false;
+}
+
+function refersToDeclaration(id: Identifier, declarationNode: Node, name: string): boolean {
+    const parent = id.getParent();
+    if (!parent) return false;
+    if (Node.isPropertyAccessExpression(parent) && parent.getNameNode() === id) return false;
+    if (Node.isPropertyAssignment(parent) && parent.getNameNode() === id) return false;
+    if (
+        (Node.isMethodDeclaration(parent) ||
+            Node.isGetAccessorDeclaration(parent) ||
+            Node.isSetAccessorDeclaration(parent) ||
+            Node.isFunctionDeclaration(parent) ||
+            Node.isClassDeclaration(parent) ||
+            Node.isParameterDeclaration(parent) ||
+            Node.isBindingElement(parent) ||
+            Node.isVariableDeclaration(parent)) &&
+        parent.getNameNode() === id
+    ) {
+        return false;
+    }
+
+    const targetScope = declarationScope(declarationNode);
+    if (!targetScope) return false;
+
+    let current: Node | undefined = id.getParent();
+    while (current) {
+        if (declaresLocalBinding(current, name, declarationNode)) {
+            return current === targetScope;
+        }
+        if (current === targetScope) {
+            return true;
+        }
+        current = current.getParent();
+    }
+    return false;
+}
+
+function declarationScope(declarationNode: Node): Node | undefined {
+    const declList = declarationNode.getFirstAncestorByKind(SyntaxKind.VariableDeclarationList);
+    const isVar = declList?.getDeclarationKind() === VariableDeclarationKind.Var;
+    return declarationNode.getFirstAncestor((node) =>
+        isVar ? isFunctionLikeScope(node) : isLexicalScope(node),
+    );
+}
+
+function isFunctionLikeScope(node: Node): boolean {
+    return (
+        Node.isSourceFile(node) ||
+        Node.isFunctionDeclaration(node) ||
+        Node.isFunctionExpression(node) ||
+        Node.isArrowFunction(node) ||
+        Node.isMethodDeclaration(node) ||
+        Node.isGetAccessorDeclaration(node) ||
+        Node.isSetAccessorDeclaration(node) ||
+        Node.isConstructorDeclaration(node) ||
+        Node.isModuleBlock(node)
+    );
+}
+
+function isLexicalScope(node: Node): boolean {
+    return (
+        isFunctionLikeScope(node) ||
+        Node.isBlock(node) ||
+        Node.isCaseBlock(node) ||
+        Node.isForStatement(node) ||
+        Node.isForInStatement(node) ||
+        Node.isForOfStatement(node)
+    );
+}
+
+function declaresLocalBinding(scope: Node, name: string, excludeNode: Node): boolean {
+    if (
+        Node.isFunctionDeclaration(scope) ||
+        Node.isFunctionExpression(scope) ||
+        Node.isArrowFunction(scope) ||
+        Node.isMethodDeclaration(scope) ||
+        Node.isGetAccessorDeclaration(scope) ||
+        Node.isSetAccessorDeclaration(scope) ||
+        Node.isConstructorDeclaration(scope)
+    ) {
+        for (const param of scope.getParameters()) {
+            if (bindingHasName(param.getNameNode(), name, excludeNode)) return true;
+        }
+        if (
+            (Node.isFunctionExpression(scope) || Node.isClassExpression(scope)) &&
+            scope.getNameNode() !== excludeNode &&
+            scope.getName() === name
+        ) {
+            return true;
+        }
+    }
+
+    if (Node.isCatchClause(scope)) {
+        const varDecl = scope.getVariableDeclaration();
+        if (varDecl && bindingHasName(varDecl.getNameNode(), name, excludeNode)) return true;
+    }
+
+    if (
+        Node.isForStatement(scope) ||
+        Node.isForInStatement(scope) ||
+        Node.isForOfStatement(scope)
+    ) {
+        const init = scope.getInitializer();
+        if (init && Node.isVariableDeclarationList(init)) {
+            for (const decl of init.getDeclarations()) {
+                if (bindingHasName(decl.getNameNode(), name, excludeNode)) return true;
+            }
+        }
+    }
+
+    if (Node.isCaseBlock(scope)) {
+        for (const clause of scope.getClauses()) {
+            if (statementsDeclareBinding(clause.getStatements(), name, excludeNode)) {
+                return true;
+            }
+        }
+    }
+
+    if (Node.isBlock(scope) || Node.isModuleBlock(scope) || Node.isSourceFile(scope)) {
+        if (statementsDeclareBinding(scope.getStatements(), name, excludeNode)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+function statementsDeclareBinding(
+    statements: readonly Node[],
+    name: string,
+    excludeNode: Node,
+): boolean {
+    for (const stmt of statements) {
+        if (Node.isVariableStatement(stmt)) {
+            for (const decl of stmt.getDeclarations()) {
+                if (bindingHasName(decl.getNameNode(), name, excludeNode)) return true;
+            }
+        } else if (
+            (Node.isFunctionDeclaration(stmt) ||
+                Node.isClassDeclaration(stmt) ||
+                Node.isEnumDeclaration(stmt)) &&
+            stmt.getNameNode() !== excludeNode &&
+            stmt.getName() === name
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function bindingHasName(nameNode: Node, name: string, excludeNode: Node): boolean {
+    if (Node.isIdentifier(nameNode)) {
+        return nameNode !== excludeNode && nameNode.getText() === name;
+    }
+    if (Node.isObjectBindingPattern(nameNode) || Node.isArrayBindingPattern(nameNode)) {
+        for (const element of nameNode.getElements()) {
+            if (
+                Node.isBindingElement(element) &&
+                bindingHasName(element.getNameNode(), name, excludeNode)
+            ) {
+                return true;
+            }
         }
     }
     return false;
