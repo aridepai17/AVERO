@@ -562,6 +562,13 @@ function FileStructure(props: {
                     <span className="text-incoming">{importedBy.length}</span>{' '}
                     {importedBy.length === 1 ? 'file' : 'files'}
                 </Fact>
+                <Fact label="Exports">
+                    {file.exports.length === 0 ? (
+                        <span className="text-fg-muted">nothing named in this file</span>
+                    ) : (
+                        <span className="font-mono break-all">{file.exports.join(', ')}</span>
+                    )}
+                </Fact>
             </dl>
             <div className="border-line flex gap-1.5 border-b px-3 py-2">
                 <WalkButton
@@ -719,6 +726,7 @@ function EdgeMarks({ neighbour }: { neighbour: Neighbour }) {
     const marks = [
         ...(neighbour.kinds.includes('re-export') ? ['re-export'] : []),
         ...(neighbour.kinds.includes('dynamic-import') ? ['dynamic'] : []),
+        ...(neighbour.kinds.includes('require') ? ['require'] : []),
         ...(neighbour.typeOnly ? ['type'] : []),
     ];
     if (marks.length === 0) return null;
