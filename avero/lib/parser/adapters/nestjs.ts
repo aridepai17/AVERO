@@ -216,16 +216,22 @@ function usesRouterModule(source: SourceFile): boolean {
 
 function isRouterModuleBinding(source: SourceFile, declarationId: Identifier): boolean {
     const name = declarationId.getText();
+    const declSymbol = declarationId.getSymbol();
+
     for (const id of source.getDescendantsOfKind(SyntaxKind.Identifier)) {
         if (id === declarationId || id.getText() !== name) continue;
+        if (declSymbol && id.getSymbol() !== declSymbol) continue;
         const parent = id.getParent();
         if (Node.isPropertyAccessExpression(parent) && parent.getNameNode() === id) continue;
+        if (Node.isPropertyAssignment(parent) && parent.getNameNode() === id) continue;
         if (isRouterModuleExpression(source, id)) return true;
     }
     return false;
 }
 
 function isRouterModuleExpression(source: SourceFile, expr: Expression): boolean {
+    if (isTypeOnlyContext(expr)) return false;
+
     let current: Expression = expr;
     while (
         current.getParent() &&
@@ -240,7 +246,6 @@ function isRouterModuleExpression(source: SourceFile, expr: Expression): boolean
 
     const parent = current.getParent();
     if (!parent) return true;
-    if (Node.isTypeQuery(parent)) return false;
 
     if (Node.isPropertyAccessExpression(parent) && parent.getExpression() === current) {
         return parent.getName() === 'RouterModule';
@@ -277,6 +282,39 @@ function isRouterModuleExpression(source: SourceFile, expr: Expression): boolean
     // Any unresolved usage (passing the namespace object around, exporting it,
     // spreading it, etc.) prevents ruling out RouterModule statically.
     return true;
+}
+
+function isTypeOnlyContext(node: Node): boolean {
+    let current: Node | undefined = node.getParent();
+    while (current) {
+        if (Node.isComputedPropertyName(current)) return false;
+        if (
+            Node.isTypeNode(current) ||
+            Node.isTypeAliasDeclaration(current) ||
+            Node.isInterfaceDeclaration(current) ||
+            Node.isJSDoc(current)
+        ) {
+            return true;
+        }
+        if (Node.isHeritageClause(current) && current.getToken() === SyntaxKind.ImplementsKeyword) {
+            return true;
+        }
+        if (
+            (Node.isImportEqualsDeclaration(current) ||
+                Node.isExportSpecifier(current) ||
+                Node.isExportDeclaration(current) ||
+                Node.isImportSpecifier(current) ||
+                Node.isImportDeclaration(current)) &&
+            current.isTypeOnly()
+        ) {
+            return true;
+        }
+        if (Node.isModifierable(current) && current.hasModifier(SyntaxKind.DeclareKeyword)) {
+            return true;
+        }
+        current = current.getParent();
+    }
+    return false;
 }
 
 /** The paths @Controller() puts in front of its methods, or why they aren't known. */
@@ -378,12 +416,13 @@ function joinPath(pieces: string[]): string {
     return joined === '' ? '/' : joined;
 }
 
-/** Local name → exported name, for the named imports from one module. */
+/** Local name → exported name, for the named runtime imports from one module. */
 function importsFrom(source: SourceFile, module: string): Map<string, string> {
     const names = new Map<string, string>();
     for (const declaration of source.getImportDeclarations()) {
-        if (declaration.getModuleSpecifierValue() !== module) continue;
+        if (declaration.isTypeOnly() || declaration.getModuleSpecifierValue() !== module) continue;
         for (const specifier of declaration.getNamedImports()) {
+            if (specifier.isTypeOnly()) continue;
             names.set(
                 specifier.getAliasNode()?.getText() ?? specifier.getName(),
                 specifier.getName(),
