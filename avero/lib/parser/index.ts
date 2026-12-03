@@ -169,7 +169,7 @@ export function parseSelection({ root, walk }: Selection): ParseResult {
         })
         .sort((a, b) => a.path.localeCompare(b.path));
 
-    const routes: Route[] = [];
+    const rawRoutes: Route[] = [];
     const omitted: OmittedRoute[] = [];
     const withheld: WithheldRoutes[] = [];
 
@@ -187,7 +187,7 @@ export function parseSelection({ root, walk }: Selection): ParseResult {
 
         const report = adapter.routes({ files: projectFiles, unparsed: projectUnparsed });
         for (const r of report.routes) {
-            routes.push({
+            rawRoutes.push({
                 file: fromProject(proj.path, r.path),
                 method: r.method,
                 pattern: r.pattern,
@@ -206,13 +206,15 @@ export function parseSelection({ root, walk }: Selection): ParseResult {
         }
     }
 
-    routes.sort(
+    rawRoutes.sort(
         (a, b) =>
             a.file.localeCompare(b.file) ||
             a.line - b.line ||
             a.method.localeCompare(b.method) ||
             a.pattern.localeCompare(b.pattern),
     );
+    const routes = dedupeRoutes(rawRoutes);
+
     omitted.sort(
         (a, b) =>
             a.file.localeCompare(b.file) || a.line - b.line || a.reason.localeCompare(b.reason),
@@ -244,6 +246,18 @@ export function parseSelection({ root, walk }: Selection): ParseResult {
         },
         configs: resolver.configs(),
     };
+}
+
+function dedupeRoutes(raw: readonly Route[]): Route[] {
+    const seen = new Set<string>();
+    const unique: Route[] = [];
+    for (const route of raw) {
+        const key = `${route.file}\0${route.method}\0${route.pattern}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        unique.push(route);
+    }
+    return unique;
 }
 
 function emptyCounts(): StatusCounts {
