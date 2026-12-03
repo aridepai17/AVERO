@@ -3,11 +3,11 @@ import type { Role } from '../roles.ts';
 // The shape the parser writes. Everything built after the parser reads this,
 // so changing it means bumping SCHEMA_VERSION and updating the validator.
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
-export type EdgeKind = 'import' | 're-export' | 'dynamic-import';
+export type EdgeKind = 'import' | 're-export' | 'dynamic-import' | 'require';
 
-export const EDGE_KINDS: readonly EdgeKind[] = ['import', 're-export', 'dynamic-import'];
+export const EDGE_KINDS: readonly EdgeKind[] = ['import', 're-export', 'dynamic-import', 'require'];
 
 export type ParsedFile = {
     /** Repository-relative, forward slashes. */
@@ -26,6 +26,12 @@ export type ParsedFile = {
     reachedBy: string | null;
     /** Convention role assigned by the project's framework adapter, or null. */
     role: Role | null;
+    /**
+     * The names this file exports, ESM and CommonJS alike, as written in it, in
+     * source order. `export * from` adds nothing here: which names it passes on
+     * lives in the other file, and that file is a re-export edge away.
+     */
+    exports: string[];
 };
 
 /** The repository root, and every folder below it whose package.json a framework adapter detected. */
@@ -88,6 +94,7 @@ export type ExcludedReason =
 
 export type UnresolvedReason =
     | 'non-literal-dynamic-import'
+    | 'non-literal-require'
     | 'file-not-found'
     | 'directory-without-index'
     | 'alias-target-not-found'
@@ -102,7 +109,7 @@ export type ImportStatus =
 
 export type UnresolvedImport = {
     from: string;
-    /** The literal text; for a non-literal dynamic import, the expression source. */
+    /** The literal text; for a non-literal dynamic import or require, the expression source. */
     specifier: string;
     kind: EdgeKind;
     line: number;
