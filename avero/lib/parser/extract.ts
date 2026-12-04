@@ -1,3 +1,4 @@
+import path from 'node:path';
 import {
     type ExportDeclaration,
     type Identifier,
@@ -5,6 +6,8 @@ import {
     Node,
     type SourceFile,
     SyntaxKind,
+    type Symbol as TsSymbol,
+    VariableDeclarationKind,
 } from 'ts-morph';
 import type { EdgeKind } from './types.ts';
 
@@ -14,12 +17,15 @@ export type RawImport = {
     typeOnly: boolean;
     isRequire: boolean;
 } & (
-    | { literal: true; specifier: string }
+    | { literal: true; specifier: string; fromPath?: string }
     // import(someVariable), require(someVariable): seen and reported, but there is no path to resolve.
-    | { literal: false; expression: string }
+    | { literal: false; expression: string; detail?: string }
 );
 
-export function extractImports(sourceFile: SourceFile): RawImport[] {
+export function extractImports(
+    sourceFile: SourceFile,
+    filePath: string = sourceFile.getFilePath(),
+): RawImport[] {
     const found: RawImport[] = [];
 
     for (const decl of sourceFile.getImportDeclarations()) {
@@ -68,16 +74,33 @@ export function extractImports(sourceFile: SourceFile): RawImport[] {
     // so nothing here sees it a second time.
     for (const call of sourceFile.getDescendantsOfKind(SyntaxKind.CallExpression)) {
         const callee = call.getExpression();
+        const requireCallee =
+            callee.getKind() === SyntaxKind.ImportKeyword
+                ? null
+                : classifyRequireCallee(callee, filePath);
         const kind: EdgeKind | null =
             callee.getKind() === SyntaxKind.ImportKeyword
                 ? 'dynamic-import'
-                : isRequireCallee(callee)
+                : requireCallee !== null
                   ? 'require'
                   : null;
         if (kind === null) continue;
 
         const [argument] = call.getArguments();
         const line = call.getStartLineNumber();
+
+        if (requireCallee?.kind === 'unknown-base') {
+            found.push({
+                kind: 'require',
+                literal: false,
+                expression: argument ? argument.getText() : '',
+                detail: 'createRequire base is computed at runtime',
+                line,
+                typeOnly: false,
+                isRequire: true,
+            });
+            continue;
+        }
 
         if (
             argument &&
@@ -87,6 +110,7 @@ export function extractImports(sourceFile: SourceFile): RawImport[] {
                 kind,
                 literal: true,
                 specifier: argument.getLiteralValue(),
+                ...(requireCallee?.fromPath ? { fromPath: requireCallee.fromPath } : {}),
                 line,
                 typeOnly: false,
                 isRequire: kind === 'require',
@@ -236,25 +260,256 @@ function isModuleExports(node: Node): boolean {
     );
 }
 
-function isRequireCallee(node: Node): boolean {
-    if (!Node.isIdentifier(node)) return false;
-    if (node.getText() === 'require' && !isLocallyBound(node)) return true;
-    return isCreateRequireBinding(node);
+type RequireCallee = { kind: 'resolved'; fromPath?: string } | { kind: 'unknown-base' };
+
+function classifyRequireCallee(node: Node, filePath: string): RequireCallee | null {
+    if (!Node.isIdentifier(node)) return null;
+    if (node.getText() === 'require' && !isLocallyBound(node)) return { kind: 'resolved' };
+    return resolveCreateRequireBinding(node, filePath);
 }
 
-function isCreateRequireBinding(identifier: Identifier): boolean {
+function resolveCreateRequireBinding(
+    identifier: Identifier,
+    filePath: string,
+): RequireCallee | null {
     const symbol = identifier.getSymbol();
-    if (!symbol) return false;
+    if (!symbol) return null;
     const sourceFile = identifier.getSourceFile();
     const declarations = symbol
         .getDeclarations()
         .filter((decl) => decl.getSourceFile() === sourceFile);
-    if (declarations.length !== 1) return false;
+    if (declarations.length !== 1) return null;
     const [decl] = declarations;
-    if (!decl || !Node.isVariableDeclaration(decl)) return false;
+    if (!decl || !Node.isVariableDeclaration(decl)) return null;
+    const declList = decl.getParentIfKind(SyntaxKind.VariableDeclarationList);
+    if (!declList) return null;
+    if (
+        declList.getDeclarationKind() !== VariableDeclarationKind.Const &&
+        isReassigned(symbol, sourceFile)
+    ) {
+        return null;
+    }
     const initializer = decl.getInitializer();
-    if (!initializer || !Node.isCallExpression(initializer)) return false;
-    return isCreateRequireCallee(initializer.getExpression(), sourceFile);
+    if (!initializer || !Node.isCallExpression(initializer)) return null;
+    if (!isCreateRequireCallee(initializer.getExpression(), sourceFile)) return null;
+    return resolveCreateRequireBase(initializer.getArguments()[0], filePath);
+}
+
+const ASSIGNMENT_OPERATORS = new Set<SyntaxKind>([
+    SyntaxKind.EqualsToken,
+    SyntaxKind.PlusEqualsToken,
+    SyntaxKind.MinusEqualsToken,
+    SyntaxKind.AsteriskAsteriskEqualsToken,
+    SyntaxKind.AsteriskEqualsToken,
+    SyntaxKind.SlashEqualsToken,
+    SyntaxKind.PercentEqualsToken,
+    SyntaxKind.LessThanLessThanEqualsToken,
+    SyntaxKind.GreaterThanGreaterThanEqualsToken,
+    SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken,
+    SyntaxKind.AmpersandEqualsToken,
+    SyntaxKind.CaretEqualsToken,
+    SyntaxKind.BarEqualsToken,
+    SyntaxKind.BarBarEqualsToken,
+    SyntaxKind.AmpersandAmpersandEqualsToken,
+    SyntaxKind.QuestionQuestionEqualsToken,
+]);
+
+function isReassigned(symbol: TsSymbol, sourceFile: SourceFile): boolean {
+    const targetName = symbol.getName();
+    for (const id of sourceFile.getDescendantsOfKind(SyntaxKind.Identifier)) {
+        if (id.getText() !== targetName) continue;
+        if (id.getSymbol() !== symbol) continue;
+        if (isWriteReference(id)) return true;
+    }
+    return false;
+}
+
+function isWriteReference(id: Identifier): boolean {
+    const parent = id.getParent();
+    if (!parent) return false;
+
+    if (
+        (Node.isPrefixUnaryExpression(parent) || Node.isPostfixUnaryExpression(parent)) &&
+        (parent.getOperatorToken() === SyntaxKind.PlusPlusToken ||
+            parent.getOperatorToken() === SyntaxKind.MinusMinusToken)
+    ) {
+        return true;
+    }
+
+    let current: Node = id;
+    while (true) {
+        const p = current.getParent();
+        if (!p) break;
+        if (
+            Node.isBinaryExpression(p) &&
+            ASSIGNMENT_OPERATORS.has(p.getOperatorToken().getKind())
+        ) {
+            return p.getLeft() === current;
+        }
+        if (Node.isForOfStatement(p) || Node.isForInStatement(p)) {
+            return p.getInitializer() === current;
+        }
+        if (
+            Node.isParenthesizedExpression(p) ||
+            Node.isArrayLiteralExpression(p) ||
+            Node.isObjectLiteralExpression(p) ||
+            Node.isShorthandPropertyAssignment(p) ||
+            Node.isSpreadAssignment(p) ||
+            Node.isSpreadElement(p) ||
+            Node.isAsExpression(p) ||
+            Node.isSatisfiesExpression(p) ||
+            Node.isNonNullExpression(p)
+        ) {
+            current = p;
+            continue;
+        }
+        if (Node.isPropertyAssignment(p)) {
+            if (p.getInitializer() === current) {
+                current = p;
+                continue;
+            }
+            return false;
+        }
+        if (
+            Node.isBinaryExpression(p) &&
+            p.getOperatorToken().getKind() === SyntaxKind.EqualsToken
+        ) {
+            if (p.getLeft() === current) {
+                current = p;
+                continue;
+            }
+            return false;
+        }
+        break;
+    }
+
+    return false;
+}
+
+function resolveCreateRequireBase(arg: Node | undefined, filePath: string): RequireCallee {
+    const expr = unwrapExpression(arg);
+    if (!expr) return { kind: 'unknown-base' };
+
+    if (isCurrentFileExpression(expr)) {
+        return { kind: 'resolved' };
+    }
+
+    // new URL('../shared/entry.cjs', import.meta.url)
+    if (Node.isNewExpression(expr) && expr.getExpression().getText() === 'URL') {
+        const [relArg, baseArg] = expr.getArguments();
+        if (!isImportMetaBase(unwrapExpression(baseArg))) return { kind: 'unknown-base' };
+        const rel = literalText(unwrapExpression(relArg));
+        if (rel === null) return { kind: 'unknown-base' };
+        return resolveRelativeCreateRequirePath(rel, filePath);
+    }
+
+    // path.join(__dirname, 'entry.cjs') / path.resolve(__dirname, '../shared/entry.cjs')
+    if (Node.isCallExpression(expr) && isPathJoinOrResolve(expr.getExpression())) {
+        const [anchorArg, ...segmentArgs] = expr.getArguments();
+        if (!isCurrentDirExpression(unwrapExpression(anchorArg))) return { kind: 'unknown-base' };
+        const segments: string[] = [];
+        for (const segArg of segmentArgs) {
+            const seg = literalText(unwrapExpression(segArg));
+            if (seg === null) return { kind: 'unknown-base' };
+            segments.push(seg);
+        }
+        return resolveRelativeCreateRequirePath(segments.join('/'), filePath);
+    }
+
+    return { kind: 'unknown-base' };
+}
+
+function resolveRelativeCreateRequirePath(rawPath: string, filePath: string): RequireCallee {
+    if (rawPath.startsWith('/') || /^[a-zA-Z][a-zA-Z\d+.-]*:/.test(rawPath)) {
+        return { kind: 'unknown-base' };
+    }
+    const pathname = rawPath.split(/[?#]/)[0] ?? '';
+    const baseDir = path.posix.dirname(filePath);
+    const isDirTarget =
+        pathname === '' ||
+        pathname === '.' ||
+        pathname === '..' ||
+        pathname.endsWith('/') ||
+        pathname.endsWith('/.') ||
+        pathname.endsWith('/..');
+    const normalized = path.posix.normalize(path.posix.join(baseDir, pathname));
+    if (normalized === '..' || normalized.startsWith('../')) {
+        return { kind: 'unknown-base' };
+    }
+    const fromPath = isDirTarget ? path.posix.join(normalized, '__createRequire__') : normalized;
+    return { kind: 'resolved', fromPath };
+}
+
+function unwrapExpression(node: Node | undefined): Node | undefined {
+    let current = node;
+    while (current) {
+        if (Node.isParenthesizedExpression(current)) {
+            current = current.getExpression();
+        } else if (
+            Node.isAsExpression(current) ||
+            Node.isSatisfiesExpression(current) ||
+            Node.isNonNullExpression(current)
+        ) {
+            current = current.getExpression();
+        } else {
+            break;
+        }
+    }
+    return current;
+}
+
+function isImportMetaProperty(node: Node | undefined, prop: string): boolean {
+    return (
+        !!node &&
+        Node.isPropertyAccessExpression(node) &&
+        node.getName() === prop &&
+        Node.isMetaProperty(node.getExpression())
+    );
+}
+
+function isCurrentFileExpression(node: Node): boolean {
+    if (isImportMetaProperty(node, 'url') || isImportMetaProperty(node, 'filename')) return true;
+    if (isUnboundIdentifier(node, '__filename')) return true;
+    if (Node.isCallExpression(node)) {
+        const callee = node.getExpression();
+        const isFileUrlToPath =
+            (Node.isIdentifier(callee) && callee.getText() === 'fileURLToPath') ||
+            (Node.isPropertyAccessExpression(callee) && callee.getName() === 'fileURLToPath');
+        if (isFileUrlToPath) {
+            return isImportMetaProperty(unwrapExpression(node.getArguments()[0]), 'url');
+        }
+    }
+    return false;
+}
+
+function isCurrentDirExpression(node: Node | undefined): boolean {
+    if (!node) return false;
+    return isUnboundIdentifier(node, '__dirname') || isImportMetaProperty(node, 'dirname');
+}
+
+function isImportMetaBase(node: Node | undefined): boolean {
+    if (!node) return false;
+    if (isImportMetaProperty(node, 'url')) return true;
+    if (Node.isNewExpression(node) && node.getExpression().getText() === 'URL') {
+        const [relArg, baseArg] = node.getArguments();
+        const rel = literalText(unwrapExpression(relArg));
+        return (
+            (rel === '.' || rel === './') && isImportMetaProperty(unwrapExpression(baseArg), 'url')
+        );
+    }
+    return false;
+}
+
+function isPathJoinOrResolve(callee: Node): boolean {
+    if (Node.isIdentifier(callee)) {
+        const name = callee.getText();
+        return name === 'join' || name === 'resolve';
+    }
+    if (Node.isPropertyAccessExpression(callee)) {
+        const name = callee.getName();
+        return name === 'join' || name === 'resolve';
+    }
+    return false;
 }
 
 function isCreateRequireCallee(expr: Node, sourceFile: SourceFile): boolean {
