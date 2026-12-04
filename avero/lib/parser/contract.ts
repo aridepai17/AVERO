@@ -41,6 +41,7 @@ const EXCLUDED_REASONS: readonly ExcludedReason[] = [
 ];
 const UNRESOLVED_REASONS: readonly UnresolvedReason[] = [
     'non-literal-dynamic-import',
+    'non-literal-require',
     'file-not-found',
     'directory-without-index',
     'alias-target-not-found',
@@ -135,6 +136,7 @@ function parsedFile(value: unknown, at: string): ParsedFile {
         fanOut: count(o.fanOut, `${at}.fanOut`),
         reachedBy: nullableString(o.reachedBy, `${at}.reachedBy`),
         role: o.role === null ? null : oneOf<Role>(o.role, `${at}.role`, ROLE_IDS),
+        exports: array(o.exports, `${at}.exports`, string),
     };
 }
 
@@ -193,6 +195,7 @@ function coverage(value: unknown, at: string): Coverage {
                     byKind['dynamic-import'],
                     `${at}.imports.byKind.dynamic-import`,
                 ),
+                require: statusCounts(byKind.require, `${at}.imports.byKind.require`),
             },
             external: {
                 package: count(external.package, `${at}.imports.external.package`),

@@ -1,30 +1,10 @@
 export type Json = string | number | boolean | null | { [key: string]: Json | undefined } | Json[];
 
 export type Database = {
-    graphql_public: {
-        Tables: {
-            [_ in never]: never;
-        };
-        Views: {
-            [_ in never]: never;
-        };
-        Functions: {
-            graphql: {
-                Args: {
-                    extensions?: Json;
-                    operationName?: string;
-                    query?: string;
-                    variables?: Json;
-                };
-                Returns: Json;
-            };
-        };
-        Enums: {
-            [_ in never]: never;
-        };
-        CompositeTypes: {
-            [_ in never]: never;
-        };
+    // Allows to automatically instantiate createClient with right options
+    // instead of createClient<Database, { PostgrestVersion: 'XX' }>(URL, KEY)
+    __InternalSupabase: {
+        PostgrestVersion: '14.18';
     };
     public: {
         Tables: {
@@ -46,6 +26,7 @@ export type Database = {
                     status: Database['public']['Enums']['analysis_status'];
                     updated_at: string;
                 };
+                ComputedFields: never;
                 Insert: {
                     commit_sha?: string | null;
                     coverage?: Json | null;
@@ -116,6 +97,7 @@ export type Database = {
                     status: Database['public']['Enums']['analysis_status'];
                     updated_at: string;
                 };
+                ComputedFields: never;
                 Insert: {
                     archived_at?: string;
                     commit_sha?: string | null;
@@ -166,6 +148,7 @@ export type Database = {
                     target_file_id: string;
                     type_only: boolean;
                 };
+                ComputedFields: never;
                 Insert: {
                     analysis_id: string;
                     id?: string;
@@ -232,6 +215,7 @@ export type Database = {
                     target_file_id: string;
                     type_only: boolean;
                 };
+                ComputedFields: never;
                 Insert: {
                     analysis_id: string;
                     archived_at?: string;
@@ -258,39 +242,6 @@ export type Database = {
                 };
                 Relationships: [];
             };
-            edges_legacy_archive: {
-                Row: {
-                    analysis_id: string;
-                    archived_at: string;
-                    id: string;
-                    kind: string;
-                    organization_id: string;
-                    source_file_id: string;
-                    specifier: string;
-                    target_file_id: string;
-                };
-                Insert: {
-                    analysis_id: string;
-                    archived_at?: string;
-                    id?: string;
-                    kind: string;
-                    organization_id: string;
-                    source_file_id: string;
-                    specifier: string;
-                    target_file_id: string;
-                };
-                Update: {
-                    analysis_id?: string;
-                    archived_at?: string;
-                    id?: string;
-                    kind?: string;
-                    organization_id?: string;
-                    source_file_id?: string;
-                    specifier?: string;
-                    target_file_id?: string;
-                };
-                Relationships: [];
-            };
             explanations: {
                 Row: {
                     body: string;
@@ -300,6 +251,7 @@ export type Database = {
                     model: string;
                     organization_id: string;
                 };
+                ComputedFields: never;
                 Insert: {
                     body: string;
                     created_at?: string;
@@ -341,6 +293,7 @@ export type Database = {
                     role: string;
                     source: string;
                 };
+                ComputedFields: never;
                 Insert: {
                     file_id: string;
                     id?: string;
@@ -376,6 +329,7 @@ export type Database = {
                 Row: {
                     analysis_id: string;
                     bytes: number | null;
+                    exports: string[] | null;
                     fan_in: number | null;
                     fan_out: number | null;
                     hash: string | null;
@@ -388,9 +342,11 @@ export type Database = {
                     skip_detail: string | null;
                     skip_reason: string | null;
                 };
+                ComputedFields: never;
                 Insert: {
                     analysis_id: string;
                     bytes?: number | null;
+                    exports?: string[] | null;
                     fan_in?: number | null;
                     fan_out?: number | null;
                     hash?: string | null;
@@ -406,6 +362,7 @@ export type Database = {
                 Update: {
                     analysis_id?: string;
                     bytes?: number | null;
+                    exports?: string[] | null;
                     fan_in?: number | null;
                     fan_out?: number | null;
                     hash?: string | null;
@@ -451,6 +408,7 @@ export type Database = {
                     skip_detail: string | null;
                     skip_reason: string | null;
                 };
+                ComputedFields: never;
                 Insert: {
                     analysis_id: string;
                     archived_at?: string;
@@ -491,6 +449,7 @@ export type Database = {
                     id: string;
                     organization_id: string;
                 };
+                ComputedFields: never;
                 Insert: {
                     analysis_id: string;
                     body: string;
@@ -531,6 +490,7 @@ export type Database = {
                     id: string;
                     organization_id: string;
                 };
+                ComputedFields: never;
                 Insert: {
                     analysis_id: string;
                     archived_at?: string;
@@ -549,11 +509,25 @@ export type Database = {
                 };
                 Relationships: [];
             };
+            keep_alive: {
+                Row: {
+                    id: number;
+                };
+                ComputedFields: never;
+                Insert: {
+                    id?: number;
+                };
+                Update: {
+                    id?: number;
+                };
+                Relationships: [];
+            };
             organizations: {
                 Row: {
                     created_at: string;
                     id: string;
                 };
+                ComputedFields: never;
                 Insert: {
                     created_at?: string;
                     id: string;
@@ -573,6 +547,7 @@ export type Database = {
                     repo_name: string;
                     repo_owner: string;
                 };
+                ComputedFields: never;
                 Insert: {
                     created_at?: string;
                     finished_at?: string | null;
@@ -609,6 +584,7 @@ export type Database = {
                     organization_id: string;
                     path: string;
                 };
+                ComputedFields: never;
                 Insert: {
                     analysis_id: string;
                     file_id: string;
@@ -661,6 +637,7 @@ export type Database = {
                     organization_id: string;
                     path: string;
                 };
+                ComputedFields: never;
                 Insert: {
                     analysis_id: string;
                     archived_at?: string;
@@ -856,9 +833,6 @@ export type CompositeTypes<
       : never;
 
 export const Constants = {
-    graphql_public: {
-        Enums: {},
-    },
     public: {
         Enums: {
             analysis_stage: ['fetch', 'select', 'parse', 'store'],
