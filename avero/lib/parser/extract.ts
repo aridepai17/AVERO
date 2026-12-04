@@ -1,4 +1,4 @@
-import { Node, SyntaxKind, type ImportClause, type SourceFile } from 'ts-morph';
+import { type Identifier, type ImportClause, Node, type SourceFile, SyntaxKind } from 'ts-morph';
 import type { EdgeKind } from './types.ts';
 
 export type RawImport = {
@@ -15,45 +15,44 @@ export type RawImport = {
 export function extractImports(sourceFile: SourceFile): RawImport[] {
     const found: RawImport[] = [];
 
-    // Static imports and re-exports are only legal at the top level of a module.
-    for (const statement of sourceFile.getStatements()) {
-        if (Node.isImportDeclaration(statement)) {
-            const clause = statement.getImportClause();
+    for (const decl of sourceFile.getImportDeclarations()) {
+        const clause = decl.getImportClause();
+        found.push({
+            kind: 'import',
+            literal: true,
+            specifier: decl.getModuleSpecifierValue(),
+            line: decl.getStartLineNumber(),
+            typeOnly: clause ? isTypeOnlyClause(clause) : false,
+            isRequire: false,
+        });
+    }
+
+    for (const decl of sourceFile.getExportDeclarations()) {
+        const specifier = decl.getModuleSpecifierValue();
+        if (!specifier) continue;
+        found.push({
+            kind: 're-export',
+            literal: true,
+            specifier,
+            line: decl.getStartLineNumber(),
+            typeOnly: decl.isTypeOnly(),
+            isRequire: false,
+        });
+    }
+
+    for (const decl of sourceFile.getDescendantsOfKind(SyntaxKind.ImportEqualsDeclaration)) {
+        const ref = decl.getModuleReference();
+        if (!Node.isExternalModuleReference(ref)) continue;
+        const expr = ref.getExpression();
+        if (expr && (Node.isStringLiteral(expr) || Node.isNoSubstitutionTemplateLiteral(expr))) {
             found.push({
                 kind: 'import',
                 literal: true,
-                specifier: statement.getModuleSpecifierValue(),
-                line: statement.getStartLineNumber(),
-                typeOnly: clause ? isTypeOnlyClause(clause) : false,
-                isRequire: false,
+                specifier: expr.getLiteralValue(),
+                line: decl.getStartLineNumber(),
+                typeOnly: decl.isTypeOnly(),
+                isRequire: true,
             });
-        } else if (Node.isExportDeclaration(statement)) {
-            const specifier = statement.getModuleSpecifierValue();
-            if (specifier === undefined) continue; // `export { a }` names a local, not a file
-            found.push({
-                kind: 're-export',
-                literal: true,
-                specifier,
-                line: statement.getStartLineNumber(),
-                typeOnly: statement.isTypeOnly() || allTypeOnly(statement.getNamedExports()),
-                isRequire: false,
-            });
-        } else if (Node.isImportEqualsDeclaration(statement)) {
-            // `import x = require("y")` is TypeScript import syntax, not a CommonJS require() call.
-            const reference = statement.getModuleReference();
-            if (Node.isExternalModuleReference(reference)) {
-                const expression = reference.getExpression();
-                if (expression && Node.isStringLiteral(expression)) {
-                    found.push({
-                        kind: 'import',
-                        literal: true,
-                        specifier: expression.getLiteralValue(),
-                        line: statement.getStartLineNumber(),
-                        typeOnly: statement.isTypeOnly(),
-                        isRequire: true,
-                    });
-                }
-            }
         }
     }
 
@@ -65,13 +64,14 @@ export function extractImports(sourceFile: SourceFile): RawImport[] {
         const kind: EdgeKind | null =
             callee.getKind() === SyntaxKind.ImportKeyword
                 ? 'dynamic-import'
-                : Node.isIdentifier(callee) && callee.getText() === 'require'
+                : isUnboundIdentifier(callee, 'require')
                   ? 'require'
                   : null;
         if (kind === null) continue;
 
         const [argument] = call.getArguments();
         const line = call.getStartLineNumber();
+
         if (
             argument &&
             (Node.isStringLiteral(argument) || Node.isNoSubstitutionTemplateLiteral(argument))
@@ -117,7 +117,8 @@ export function extractExports(sourceFile: SourceFile): string[] {
             const namespace = statement.getNamespaceExport();
             if (namespace) add(namespace.getName(), statement);
             for (const specifier of statement.getNamedExports()) {
-                add(specifier.getAliasNode()?.getText() ?? specifier.getName(), specifier);
+                const name = specifier.getAliasNode() ?? specifier.getNameNode();
+                add(literalText(name) ?? name.getText(), specifier);
             }
         } else if (Node.isExportAssignment(statement)) {
             // `export = x` is TypeScript's spelling of module.exports = x.
@@ -126,14 +127,7 @@ export function extractExports(sourceFile: SourceFile): string[] {
         } else if (Node.isVariableStatement(statement)) {
             if (!statement.hasExportKeyword()) continue;
             for (const declaration of statement.getDeclarations()) {
-                const name = declaration.getNameNode();
-                if (Node.isIdentifier(name)) add(name.getText(), name);
-                // `export const { a, b: c } = x` exports a and c.
-                else
-                    for (const element of name.getDescendantsOfKind(SyntaxKind.BindingElement)) {
-                        const bound = element.getNameNode();
-                        if (Node.isIdentifier(bound)) add(bound.getText(), bound);
-                    }
+                collectBindingNames(declaration.getNameNode(), add);
             }
         } else if (
             Node.isFunctionDeclaration(statement) ||
@@ -165,10 +159,7 @@ export function extractExports(sourceFile: SourceFile): string[] {
         // module.exports.name = …, exports.name = …, and the ["name"] forms.
         if (Node.isPropertyAccessExpression(target) || Node.isElementAccessExpression(target)) {
             const object = target.getExpression();
-            if (
-                !isModuleExports(object) &&
-                !(Node.isIdentifier(object) && object.getText() === 'exports')
-            ) {
+            if (!isModuleExports(object) && !isUnboundIdentifier(object, 'exports')) {
                 continue;
             }
             const name = Node.isPropertyAccessExpression(target)
@@ -183,13 +174,32 @@ export function extractExports(sourceFile: SourceFile): string[] {
     for (const call of sourceFile.getDescendantsOfKind(SyntaxKind.CallExpression)) {
         if (call.getExpression().getText() !== 'Object.defineProperty') continue;
         const [object, key] = call.getArguments();
-        if (!object || !(isModuleExports(object) || object.getText() === 'exports')) continue;
+        if (!object || !(isModuleExports(object) || isUnboundIdentifier(object, 'exports'))) {
+            continue;
+        }
         const name = literalText(key);
         if (name !== null && name !== '__esModule') add(name, call);
     }
 
     found.sort((a, b) => a.at - b.at);
     return [...new Set(found.map((f) => f.name))];
+}
+
+function collectBindingNames(node: Node, add: (name: string, at: Node) => void): void {
+    if (Node.isIdentifier(node)) {
+        add(node.getText(), node);
+    } else if (Node.isObjectBindingPattern(node)) {
+        for (const element of node.getElements()) {
+            collectBindingNames(element.getNameNode(), add);
+        }
+    } else if (Node.isArrayBindingPattern(node)) {
+        for (const element of node.getElements()) {
+            // Array patterns can contain OmittedExpression holes like `const [a, , b] = x`.
+            if (Node.isBindingElement(element)) {
+                collectBindingNames(element.getNameNode(), add);
+            }
+        }
+    }
 }
 
 // `module.exports = { a, b }` exports a and b. Anything else, including an
@@ -215,9 +225,40 @@ function isModuleExports(node: Node): boolean {
     return (
         Node.isPropertyAccessExpression(node) &&
         node.getName() === 'exports' &&
-        Node.isIdentifier(node.getExpression()) &&
-        node.getExpression().getText() === 'module'
+        isUnboundIdentifier(node.getExpression(), 'module')
     );
+}
+
+function isUnboundIdentifier(node: Node, name: string): boolean {
+    return Node.isIdentifier(node) && node.getText() === name && !isLocallyBound(node);
+}
+
+function isLocallyBound(identifier: Identifier): boolean {
+    const symbol = identifier.getSymbol();
+    if (!symbol) return false;
+    const sourceFile = identifier.getSourceFile();
+    return symbol.getDeclarations().some((decl) => {
+        if (decl.getSourceFile() !== sourceFile) return false;
+        if (Node.isVariableDeclaration(decl)) {
+            return !decl.getVariableStatement()?.hasDeclareKeyword();
+        }
+        if (
+            Node.isFunctionDeclaration(decl) ||
+            Node.isClassDeclaration(decl) ||
+            Node.isEnumDeclaration(decl) ||
+            Node.isModuleDeclaration(decl)
+        ) {
+            return !decl.hasDeclareKeyword();
+        }
+        return (
+            Node.isParameterDeclaration(decl) ||
+            Node.isBindingElement(decl) ||
+            Node.isImportSpecifier(decl) ||
+            Node.isImportClause(decl) ||
+            Node.isNamespaceImport(decl) ||
+            Node.isImportEqualsDeclaration(decl)
+        );
+    });
 }
 
 function literalText(node: Node | undefined): string | null {
@@ -231,9 +272,6 @@ function isTypeOnlyClause(clause: ImportClause): boolean {
     if (clause.isTypeOnly()) return true;
     // `import { type A, type B } from` erases entirely; one value binding keeps it.
     if (clause.getDefaultImport() || clause.getNamespaceImport()) return false;
-    return allTypeOnly(clause.getNamedImports());
-}
-
-function allTypeOnly(specifiers: { isTypeOnly(): boolean }[]): boolean {
-    return specifiers.length > 0 && specifiers.every((specifier) => specifier.isTypeOnly());
+    const named = clause.getNamedImports();
+    return named.length > 0 && named.every((specifier) => specifier.isTypeOnly());
 }
