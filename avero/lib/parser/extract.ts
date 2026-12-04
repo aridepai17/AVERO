@@ -1,4 +1,11 @@
-import { type Identifier, type ImportClause, Node, type SourceFile, SyntaxKind } from 'ts-morph';
+import {
+    type ExportDeclaration,
+    type Identifier,
+    type ImportClause,
+    Node,
+    type SourceFile,
+    SyntaxKind,
+} from 'ts-morph';
 import type { EdgeKind } from './types.ts';
 
 export type RawImport = {
@@ -35,7 +42,7 @@ export function extractImports(sourceFile: SourceFile): RawImport[] {
             literal: true,
             specifier,
             line: decl.getStartLineNumber(),
-            typeOnly: decl.isTypeOnly(),
+            typeOnly: isTypeOnlyExport(decl),
             isRequire: false,
         });
     }
@@ -64,7 +71,7 @@ export function extractImports(sourceFile: SourceFile): RawImport[] {
         const kind: EdgeKind | null =
             callee.getKind() === SyntaxKind.ImportKeyword
                 ? 'dynamic-import'
-                : isUnboundIdentifier(callee, 'require')
+                : isRequireCallee(callee)
                   ? 'require'
                   : null;
         if (kind === null) continue;
@@ -229,6 +236,69 @@ function isModuleExports(node: Node): boolean {
     );
 }
 
+function isRequireCallee(node: Node): boolean {
+    if (!Node.isIdentifier(node)) return false;
+    if (node.getText() === 'require' && !isLocallyBound(node)) return true;
+    return isCreateRequireBinding(node);
+}
+
+function isCreateRequireBinding(identifier: Identifier): boolean {
+    const symbol = identifier.getSymbol();
+    if (!symbol) return false;
+    const sourceFile = identifier.getSourceFile();
+    const declarations = symbol
+        .getDeclarations()
+        .filter((decl) => decl.getSourceFile() === sourceFile);
+    if (declarations.length !== 1) return false;
+    const [decl] = declarations;
+    if (!decl || !Node.isVariableDeclaration(decl)) return false;
+    const initializer = decl.getInitializer();
+    if (!initializer || !Node.isCallExpression(initializer)) return false;
+    return isCreateRequireCallee(initializer.getExpression(), sourceFile);
+}
+
+function isCreateRequireCallee(expr: Node, sourceFile: SourceFile): boolean {
+    if (Node.isIdentifier(expr)) {
+        const symbol = expr.getSymbol();
+        if (!symbol) return false;
+        return symbol.getDeclarations().some((decl) => {
+            if (decl.getSourceFile() !== sourceFile || !Node.isImportSpecifier(decl)) return false;
+            if (decl.getName() !== 'createRequire') return false;
+            const importDecl = decl.getFirstAncestorByKind(SyntaxKind.ImportDeclaration);
+            return importDecl ? isNodeModuleSpecifier(importDecl.getModuleSpecifierValue()) : false;
+        });
+    }
+
+    if (Node.isPropertyAccessExpression(expr) && expr.getName() === 'createRequire') {
+        const target = expr.getExpression();
+        if (!Node.isIdentifier(target)) return false;
+        const symbol = target.getSymbol();
+        if (!symbol) return false;
+        return symbol.getDeclarations().some((decl) => {
+            if (decl.getSourceFile() !== sourceFile) return false;
+            if (Node.isImportClause(decl) || Node.isNamespaceImport(decl)) {
+                const importDecl = decl.getFirstAncestorByKind(SyntaxKind.ImportDeclaration);
+                return importDecl
+                    ? isNodeModuleSpecifier(importDecl.getModuleSpecifierValue())
+                    : false;
+            }
+            if (Node.isImportEqualsDeclaration(decl)) {
+                const ref = decl.getModuleReference();
+                if (!Node.isExternalModuleReference(ref)) return false;
+                const spec = literalText(ref.getExpression());
+                return spec !== null && isNodeModuleSpecifier(spec);
+            }
+            return false;
+        });
+    }
+
+    return false;
+}
+
+function isNodeModuleSpecifier(specifier: string): boolean {
+    return specifier === 'module' || specifier === 'node:module';
+}
+
 function isUnboundIdentifier(node: Node, name: string): boolean {
     return Node.isIdentifier(node) && node.getText() === name && !isLocallyBound(node);
 }
@@ -273,5 +343,12 @@ function isTypeOnlyClause(clause: ImportClause): boolean {
     // `import { type A, type B } from` erases entirely; one value binding keeps it.
     if (clause.getDefaultImport() || clause.getNamespaceImport()) return false;
     const named = clause.getNamedImports();
+    return named.length > 0 && named.every((specifier) => specifier.isTypeOnly());
+}
+
+function isTypeOnlyExport(decl: ExportDeclaration): boolean {
+    if (decl.isTypeOnly()) return true;
+    // `export { type A, type B } from` erases entirely; one value binding keeps it.
+    const named = decl.getNamedExports();
     return named.length > 0 && named.every((specifier) => specifier.isTypeOnly());
 }
