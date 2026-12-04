@@ -97,11 +97,11 @@ export function parseSelection({ root, walk }: Selection): ParseResult {
 
     for (const { candidate, sourceFile } of parsed) {
         exportsOf.set(candidate.path, extractExports(sourceFile));
-        for (const found of extractImports(sourceFile)) {
+        for (const found of extractImports(sourceFile, candidate.path)) {
             const specifier = found.literal ? found.specifier : found.expression;
             const outcome: ImportStatus = found.literal
                 ? resolver.resolve(
-                      candidate.absolutePath,
+                      found.fromPath ? path.resolve(root, found.fromPath) : candidate.absolutePath,
                       found.specifier,
                       found.kind,
                       found.isRequire,
@@ -112,7 +112,7 @@ export function parseSelection({ root, walk }: Selection): ParseResult {
                           found.kind === 'require'
                               ? 'non-literal-require'
                               : 'non-literal-dynamic-import',
-                      detail: 'the path is computed at runtime',
+                      detail: found.detail ?? 'the path is computed at runtime',
                   };
 
             coverage.total.seen++;
