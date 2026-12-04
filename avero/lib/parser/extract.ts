@@ -7,6 +7,7 @@ import {
     type SourceFile,
     SyntaxKind,
     type Symbol as TsSymbol,
+    type VariableDeclaration,
     VariableDeclarationKind,
 } from 'ts-morph';
 import type { EdgeKind } from './types.ts';
@@ -27,6 +28,7 @@ export function extractImports(
     filePath: string = sourceFile.getFilePath(),
 ): RawImport[] {
     const found: RawImport[] = [];
+    const bindingCache = new Map<VariableDeclaration, RequireCallee | null>();
 
     for (const decl of sourceFile.getImportDeclarations()) {
         const clause = decl.getImportClause();
@@ -77,7 +79,7 @@ export function extractImports(
         const requireCallee =
             callee.getKind() === SyntaxKind.ImportKeyword
                 ? null
-                : classifyRequireCallee(callee, filePath);
+                : classifyRequireCallee(callee, filePath, bindingCache);
         const kind: EdgeKind | null =
             callee.getKind() === SyntaxKind.ImportKeyword
                 ? 'dynamic-import'
@@ -262,15 +264,20 @@ function isModuleExports(node: Node): boolean {
 
 type RequireCallee = { kind: 'resolved'; fromPath?: string } | { kind: 'unknown-base' };
 
-function classifyRequireCallee(node: Node, filePath: string): RequireCallee | null {
+function classifyRequireCallee(
+    node: Node,
+    filePath: string,
+    bindingCache: Map<VariableDeclaration, RequireCallee | null>,
+): RequireCallee | null {
     if (!Node.isIdentifier(node)) return null;
     if (node.getText() === 'require' && !isLocallyBound(node)) return { kind: 'resolved' };
-    return resolveCreateRequireBinding(node, filePath);
+    return resolveCreateRequireBinding(node, filePath, bindingCache);
 }
 
 function resolveCreateRequireBinding(
     identifier: Identifier,
     filePath: string,
+    bindingCache: Map<VariableDeclaration, RequireCallee | null>,
 ): RequireCallee | null {
     const symbol = identifier.getSymbol();
     if (!symbol) return null;
@@ -281,6 +288,26 @@ function resolveCreateRequireBinding(
     if (declarations.length !== 1) return null;
     const [decl] = declarations;
     if (!decl || !Node.isVariableDeclaration(decl)) return null;
+
+    if (bindingCache.has(decl)) {
+        return bindingCache.get(decl) ?? null;
+    }
+
+    const result = evaluateCreateRequireDeclaration(decl, symbol, sourceFile, filePath);
+    bindingCache.set(decl, result);
+    return result;
+}
+
+function evaluateCreateRequireDeclaration(
+    decl: VariableDeclaration,
+    symbol: TsSymbol,
+    sourceFile: SourceFile,
+    filePath: string,
+): RequireCallee | null {
+    const initializer = decl.getInitializer();
+    if (!initializer || !Node.isCallExpression(initializer)) return null;
+    if (!isCreateRequireCallee(initializer.getExpression(), sourceFile)) return null;
+
     const declList = decl.getParentIfKind(SyntaxKind.VariableDeclarationList);
     if (!declList) return null;
     if (
@@ -289,9 +316,7 @@ function resolveCreateRequireBinding(
     ) {
         return null;
     }
-    const initializer = decl.getInitializer();
-    if (!initializer || !Node.isCallExpression(initializer)) return null;
-    if (!isCreateRequireCallee(initializer.getExpression(), sourceFile)) return null;
+
     return resolveCreateRequireBase(initializer.getArguments()[0], filePath);
 }
 
