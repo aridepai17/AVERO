@@ -5,27 +5,27 @@ import type { FrameworkAdapter } from './types.ts';
 // Express has no file conventions of its own; what it has is a folder habit
 // that its generators and most tutorials share. Repositories spell the folders
 // both ways, so singular and plural name the same role.
-const FOLDER_ROLES: Record<string, Role> = {
-    route: 'router',
-    routes: 'router',
-    router: 'router',
-    routers: 'router',
-    controller: 'controller',
-    controllers: 'controller',
-    service: 'service',
-    services: 'service',
-    model: 'model',
-    models: 'model',
-    middleware: 'middleware',
-    middlewares: 'middleware',
-};
+const FOLDER_ROLES = new Map<string, Role>([
+    ['route', 'router'],
+    ['routes', 'router'],
+    ['router', 'router'],
+    ['routers', 'router'],
+    ['controller', 'controller'],
+    ['controllers', 'controller'],
+    ['service', 'service'],
+    ['services', 'service'],
+    ['model', 'model'],
+    ['models', 'model'],
+    ['middleware', 'middleware'],
+    ['middlewares', 'middleware'],
+]);
 
 // The folder nearest the file decides, so routes/v1/middleware/auth.js is
 // middleware rather than a router.
 function folderRole(path: string): Role | null {
     const folders = path.split('/').slice(0, -1);
     for (let i = folders.length - 1; i >= 0; i--) {
-        const role = FOLDER_ROLES[folders[i] ?? ''];
+        const role = FOLDER_ROLES.get(folders[i] ?? '');
         if (role) return role;
     }
     return null;
