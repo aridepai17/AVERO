@@ -85,12 +85,14 @@ export function DetailPane(props: Props) {
 
     const [head, setHead] = useState<HeadResult | null>(null);
     const [explanationCache, setExplanationCache] = useState<Record<string, ExplainResult>>({});
+    const [pendingExplanations, setPendingExplanations] = useState<Record<string, boolean>>({});
     const [headState, setHeadState] = useState<Record<string, FileAtHead>>({});
     const [trackedAnalysisId, setTrackedAnalysisId] = useState<string | undefined>(analysisId);
 
     if (trackedAnalysisId !== analysisId) {
         setTrackedAnalysisId(analysisId);
         setExplanationCache({});
+        setPendingExplanations({});
         setHeadState({});
         setHead(null);
     }
@@ -128,6 +130,8 @@ export function DetailPane(props: Props) {
                             head={head}
                             cache={explanationCache}
                             setCache={setExplanationCache}
+                            pending={pendingExplanations}
+                            setPending={setPendingExplanations}
                             headState={headState}
                             setHeadState={setHeadState}
                             onLabelled={(role) => onLabelled?.(file.path, role)}
@@ -172,6 +176,8 @@ export function DetailPane(props: Props) {
                         head={head}
                         cache={explanationCache}
                         setCache={setExplanationCache}
+                        pending={pendingExplanations}
+                        setPending={setPendingExplanations}
                         headState={headState}
                         setHeadState={setHeadState}
                     />
@@ -207,6 +213,8 @@ function ExplanationPanel({
     head,
     cache,
     setCache,
+    pending,
+    setPending,
     headState,
     setHeadState,
     onLabelled,
@@ -218,48 +226,58 @@ function ExplanationPanel({
     head: HeadResult | null;
     cache: Record<string, ExplainResult>;
     setCache: React.Dispatch<React.SetStateAction<Record<string, ExplainResult>>>;
+    pending: Record<string, boolean>;
+    setPending: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
     headState: Record<string, FileAtHead>;
     setHeadState: React.Dispatch<React.SetStateAction<Record<string, FileAtHead>>>;
     onLabelled?: (role: ModelRole | null) => void;
 }) {
-    const cacheKey = target.kind === 'file' ? `file:${target.path}` : `folder:${target.dir}`;
-    const [loadingKey, setLoadingKey] = useState<string | null>(null);
+    const targetKey = target.kind === 'file' ? `file:${target.path}` : `folder:${target.dir}`;
+    const requestKey = `${analysisId}:${targetKey}`;
 
-    const current = cache[cacheKey] ?? null;
-    const loading = loadingKey === cacheKey;
+    const current = cache[requestKey] ?? null;
+    const loading = Boolean(pending[requestKey]);
 
     const repoMoved = head?.ok === true && head.head.toLowerCase() !== head.analysed.toLowerCase();
+    const targetKind = target.kind;
+    const targetPath = target.kind === 'file' ? target.path : null;
+    const headSha = repoMoved && head?.ok ? head.head : null;
+    const hasHeadState = targetPath !== null && Boolean(headState[targetPath]);
 
     useEffect(() => {
-        if (!analysisId || target.kind !== 'file' || !repoMoved || !head?.ok) return;
-        const headSha = head.head;
-        const filePath = target.path;
-        if (headState[filePath]) return;
+        if (!analysisId || targetKind !== 'file' || !targetPath || !headSha || hasHeadState) {
+            return;
+        }
         let active = true;
-        fileAtHeadAction(analysisId, filePath, headSha).then((res) => {
+        fileAtHeadAction(analysisId, targetPath, headSha).then((res) => {
             if (active) {
-                setHeadState((prev) => ({ ...prev, [filePath]: res }));
+                setHeadState((prev) => ({ ...prev, [targetPath]: res }));
             }
         });
         return () => {
             active = false;
         };
-    }, [analysisId, target, repoMoved, head, headState, setHeadState]);
+    }, [analysisId, targetKind, targetPath, headSha, hasHeadState, setHeadState]);
 
     async function handleGenerate() {
         if (!analysisId || loading) return;
-        setLoadingKey(cacheKey);
+        setPending((prev) => ({ ...prev, [requestKey]: true }));
         try {
             const res =
                 target.kind === 'file'
                     ? await explainFileAction(analysisId, target.path)
                     : await explainFolderAction(analysisId, target.dir);
-            setCache((prev) => ({ ...prev, [cacheKey]: res }));
+            setCache((prev) => ({ ...prev, [requestKey]: res }));
             if (res.ok && target.kind === 'file' && res.labelled) {
                 onLabelled?.(res.labelled.role);
             }
         } finally {
-            setLoadingKey((cur) => (cur === cacheKey ? null : cur));
+            setPending((prev) => {
+                if (!prev[requestKey]) return prev;
+                const next = { ...prev };
+                delete next[requestKey];
+                return next;
+            });
         }
     }
 
@@ -290,7 +308,7 @@ function ExplanationPanel({
                         ) : null}
                     </p>
                     <div>
-                        <Link href="/projects" className="text-accent hover:underline">
+                        <Link href="/" className="text-accent hover:underline">
                             Re-analyse repository →
                         </Link>
                     </div>
