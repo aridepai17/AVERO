@@ -165,8 +165,15 @@ export function AnalysisView({
                         </button>
                     </div>
 
-                    {centerTab === 'map' ? (
-                        <>
+                    <div className="relative min-h-0 flex-1">
+                        <div
+                            aria-hidden={centerTab !== 'map'}
+                            className={
+                                centerTab === 'map'
+                                    ? 'flex h-full flex-col'
+                                    : 'pointer-events-none invisible absolute inset-0 flex flex-col'
+                            }
+                        >
                             <CoverageBanner coverage={coverage} />
                             <div className="relative min-h-0 flex-1">
                                 <DependencyMap
@@ -186,16 +193,22 @@ export function AnalysisView({
                                     onDeselect={handleDeselect}
                                 />
                             </div>
-                        </>
-                    ) : (
-                        <RoutesTable
-                            routes={routes}
-                            coverage={coverage.routes}
-                            selectedPath={selection?.kind == 'file' ? selection.path : null}
-                            onSelectFile={handleReveal}
-                            onHover={setHover}
-                        />
-                    )}
+                        </div>
+
+                        {centerTab === 'routes' && (
+                            <div className="flex h-full flex-col">
+                                <RoutesTable
+                                    routes={routes}
+                                    coverage={coverage.routes}
+                                    selectedPath={
+                                        selection?.kind === 'file' ? selection.path : null
+                                    }
+                                    onSelectFile={revealFile}
+                                    onHover={setHover}
+                                />
+                            </div>
+                        )}
+                    </div>
                 </div>
             }
             detail={
