@@ -18,6 +18,12 @@ export function RoutesTable({
     onHover: (hover: Selection) => void;
 }) {
     const [activeRoute, setActiveRoute] = useState<{ file: string; key: string } | null>(null);
+    const [prevSelectedPath, setPrevSelectedPath] = useState(selectedPath);
+
+    if (selectedPath !== prevSelectedPath) {
+        setPrevSelectedPath(selectedPath);
+        setActiveRoute(null);
+    }
 
     return (
         <div className="min-h-0 flex-1 overflow-auto text-xs">
@@ -75,6 +81,7 @@ export function RoutesTable({
                                                     file: route.file,
                                                     key: routeKey,
                                                 });
+                                                setPrevSelectedPath(route.file);
                                                 onSelectFile(route.file);
                                             }}
                                             onFocus={() =>
