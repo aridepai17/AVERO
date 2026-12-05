@@ -1,6 +1,5 @@
 import type { ParsedFile } from '@/lib/parser/types';
 import { railCategories, railLabel } from '@/lib/roles';
-import { CategorySwatch } from './map/swatch';
 
 export function CategoryRail({
     files,
@@ -40,7 +39,6 @@ export function CategoryRail({
                                           : 'hover:bg-raised'
                                 }`}
                             >
-                                <CategorySwatch category={key} />
                                 <span className="flex-1 truncate text-[11px]">
                                     {railLabel(key)}
                                 </span>
