@@ -1,6 +1,16 @@
 'use client';
 
-import { useMemo, useState, type ReactNode } from 'react';
+import Link from 'next/link';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import {
+    explainFileAction,
+    explainFolderAction,
+    fileAtHeadAction,
+    repositoryHeadAction,
+    type ExplainResult,
+    type FileAtHead,
+    type HeadResult,
+} from '@/app/(workspace)/analyses/[id]/actions';
 import { categoryLabel, categoryOf, countByCategory } from '@/lib/graph/categories';
 import {
     neighboursOf,
@@ -20,6 +30,7 @@ import {
 import { adjacency, DEFAULT_DEPTH, reach, type Adjacency, type Direction } from '@/lib/graph/reach';
 import { groupFan, groupId } from '@/lib/graph/view';
 import type { Edge, ParsedFile, Project } from '@/lib/parser/types';
+import type { ModelRole } from '@/lib/roles';
 import { CategorySwatch } from './map/swatch';
 
 export type Tab = 'structure' | 'explanation';
@@ -36,10 +47,13 @@ export type RepositoryFacts = {
 };
 
 type Props = {
+    analysisId?: string;
     files: ParsedFile[];
     byPath: ReadonlyMap<string, ParsedFile>;
     edges: Edge[];
     folding: Folding;
+    modelRoles?: Record<string, ModelRole>;
+    onLabelled?: (path: string, role: ModelRole | null) => void;
     repository: RepositoryFacts;
     selection: Selection;
     hover: Selection;
@@ -54,7 +68,7 @@ type Props = {
 };
 
 export function DetailPane(props: Props) {
-    const { selection, folding, byPath } = props;
+    const { selection, folding, byPath, analysisId, modelRoles = {}, onLabelled } = props;
     const fanByDir = useMemo(() => groupFan(folding, props.edges), [folding, props.edges]);
     const graph = useMemo(() => adjacency(props.edges), [props.edges]);
 
@@ -69,21 +83,67 @@ export function DetailPane(props: Props) {
     };
     const paths: PathActions = { isHovered, onReveal: props.onReveal, onHover: props.onHover };
 
+    const [head, setHead] = useState<HeadResult | null>(null);
+    const [explanationCache, setExplanationCache] = useState<Record<string, ExplainResult>>({});
+    const [pendingExplanations, setPendingExplanations] = useState<Record<string, boolean>>({});
+    const [headState, setHeadState] = useState<Record<string, FileAtHead>>({});
+    const [trackedAnalysisId, setTrackedAnalysisId] = useState<string | undefined>(analysisId);
+
+    if (trackedAnalysisId !== analysisId) {
+        setTrackedAnalysisId(analysisId);
+        setExplanationCache({});
+        setPendingExplanations({});
+        setHeadState({});
+        setHead(null);
+    }
+
+    useEffect(() => {
+        if (!analysisId) return;
+        let active = true;
+        repositoryHeadAction(analysisId).then((res) => {
+            if (active) setHead(res);
+        });
+        return () => {
+            active = false;
+        };
+    }, [analysisId]);
+
     if (!selection) return <RepositorySummary {...props} paths={paths} />;
 
     if (selection.kind === 'file') {
         const file = byPath.get(selection.path);
         if (!file) return null;
+        const modelRole = modelRoles[file.path] ?? null;
         return (
             <Selected
                 title={<PathTitle path={file.path} paths={paths} />}
                 caption="file"
                 tab={props.tab}
                 onTab={props.onTab}
-                explanation={<ExplanationEmptyState kind="file" />}
+                explanation={
+                    analysisId ? (
+                        <ExplanationPanel
+                            target={{ kind: 'file', path: file.path }}
+                            analysisId={analysisId}
+                            byPath={byPath}
+                            paths={paths}
+                            head={head}
+                            cache={explanationCache}
+                            setCache={setExplanationCache}
+                            pending={pendingExplanations}
+                            setPending={setPendingExplanations}
+                            headState={headState}
+                            setHeadState={setHeadState}
+                            onLabelled={(role) => onLabelled?.(file.path, role)}
+                        />
+                    ) : (
+                        <ExplanationEmptyState kind="file" />
+                    )
+                }
             >
                 <FileStructure
                     file={file}
+                    modelRole={modelRole}
                     edges={props.edges}
                     graph={graph}
                     walk={props.walk}
@@ -106,10 +166,29 @@ export function DetailPane(props: Props) {
             caption="folder"
             tab={props.tab}
             onTab={props.onTab}
-            explanation={<ExplanationEmptyState kind="folder" />}
+            explanation={
+                analysisId ? (
+                    <ExplanationPanel
+                        target={{ kind: 'folder', dir: group.dir }}
+                        analysisId={analysisId}
+                        byPath={byPath}
+                        paths={paths}
+                        head={head}
+                        cache={explanationCache}
+                        setCache={setExplanationCache}
+                        pending={pendingExplanations}
+                        setPending={setPendingExplanations}
+                        headState={headState}
+                        setHeadState={setHeadState}
+                    />
+                ) : (
+                    <ExplanationEmptyState kind="folder" />
+                )
+            }
         >
             <GroupStructure
                 files={group.files}
+                modelRoles={modelRoles}
                 fan={fanByDir.get(group.dir) ?? { fanIn: 0, fanOut: 0 }}
             />
         </Selected>
@@ -121,6 +200,259 @@ type PathActions = {
     onReveal: (path: string) => void;
     onHover: (hover: Selection) => void;
 };
+
+// ── Explanation ──────────────────────────────────────────────────────────────
+
+type Target = { kind: 'file'; path: string } | { kind: 'folder'; dir: string };
+
+function ExplanationPanel({
+    target,
+    analysisId,
+    byPath,
+    paths,
+    head,
+    cache,
+    setCache,
+    pending,
+    setPending,
+    headState,
+    setHeadState,
+    onLabelled,
+}: {
+    target: Target;
+    analysisId: string;
+    byPath: ReadonlyMap<string, ParsedFile>;
+    paths: PathActions;
+    head: HeadResult | null;
+    cache: Record<string, ExplainResult>;
+    setCache: React.Dispatch<React.SetStateAction<Record<string, ExplainResult>>>;
+    pending: Record<string, boolean>;
+    setPending: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
+    headState: Record<string, FileAtHead>;
+    setHeadState: React.Dispatch<React.SetStateAction<Record<string, FileAtHead>>>;
+    onLabelled?: (role: ModelRole | null) => void;
+}) {
+    const targetKey = target.kind === 'file' ? `file:${target.path}` : `folder:${target.dir}`;
+    const requestKey = `${analysisId}:${targetKey}`;
+
+    const current = cache[requestKey] ?? null;
+    const loading = Boolean(pending[requestKey]);
+
+    const repoMoved = head?.ok === true && head.head.toLowerCase() !== head.analysed.toLowerCase();
+    const targetKind = target.kind;
+    const targetPath = target.kind === 'file' ? target.path : null;
+    const headSha = repoMoved && head?.ok ? head.head : null;
+    const hasHeadState = targetPath !== null && Boolean(headState[targetPath]);
+
+    useEffect(() => {
+        if (!analysisId || targetKind !== 'file' || !targetPath || !headSha || hasHeadState) {
+            return;
+        }
+        let active = true;
+        fileAtHeadAction(analysisId, targetPath, headSha).then((res) => {
+            if (active) {
+                setHeadState((prev) => ({ ...prev, [targetPath]: res }));
+            }
+        });
+        return () => {
+            active = false;
+        };
+    }, [analysisId, targetKind, targetPath, headSha, hasHeadState, setHeadState]);
+
+    async function handleGenerate() {
+        if (!analysisId || loading) return;
+        setPending((prev) => ({ ...prev, [requestKey]: true }));
+        try {
+            const res =
+                target.kind === 'file'
+                    ? await explainFileAction(analysisId, target.path)
+                    : await explainFolderAction(analysisId, target.dir);
+            setCache((prev) => ({ ...prev, [requestKey]: res }));
+            if (res.ok && target.kind === 'file' && res.labelled) {
+                onLabelled?.(res.labelled.role);
+            }
+        } finally {
+            setPending((prev) => {
+                if (!prev[requestKey]) return prev;
+                const next = { ...prev };
+                delete next[requestKey];
+                return next;
+            });
+        }
+    }
+
+    const fileHeadStatus = target.kind === 'file' ? headState[target.path] : undefined;
+    const fileStale =
+        target.kind === 'file' &&
+        fileHeadStatus?.ok === true &&
+        fileHeadStatus.state !== 'unchanged';
+
+    return (
+        <div className="space-y-2.5 px-3 py-3 text-[11px]">
+            {(repoMoved || fileStale) && head?.ok && (
+                <div className="border-line bg-raised space-y-1.5 rounded-[3px] border px-2 py-1.5 text-[10px]">
+                    <p>
+                        {repoMoved ? (
+                            <>
+                                Repository moved to{' '}
+                                <span className="font-mono">{head.head.slice(0, 7)}</span> (analysed
+                                at <span className="font-mono">{head.analysed.slice(0, 7)}</span>).
+                            </>
+                        ) : null}
+                        {target.kind === 'file' && fileHeadStatus?.ok ? (
+                            <>
+                                {' '}
+                                This file is <strong>{fileHeadStatus.state}</strong> at HEAD
+                                {fileStale ? ', so this explanation may be stale.' : '.'}
+                            </>
+                        ) : null}
+                    </p>
+                    <div>
+                        <Link href="/" className="text-accent hover:underline">
+                            Re-analyse repository →
+                        </Link>
+                    </div>
+                </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2">
+                <button
+                    type="button"
+                    disabled={loading}
+                    onClick={handleGenerate}
+                    className="border-accent bg-accent/15 text-fg hover:bg-accent/25 rounded-[3px] border px-2.5 py-1 text-[11px] disabled:opacity-50"
+                >
+                    {loading
+                        ? 'Explaining…'
+                        : current?.ok
+                          ? 'Regenerate explanation'
+                          : `Explain ${target.kind}`}
+                </button>
+                {current?.ok && (
+                    <span className="text-fg-muted font-mono text-[10px]">
+                        {current.model} · {current.cached ? 'cached' : 'fresh'}
+                    </span>
+                )}
+            </div>
+
+            {!current && !loading && <ExplanationEmptyState kind={target.kind} />}
+
+            {current && !current.ok && (
+                <p className="text-fg rounded-[3px] border border-red-500/40 bg-red-500/10 px-2.5 py-2">
+                    {current.error}
+                </p>
+            )}
+
+            {current?.ok && (
+                <>
+                    {current.labelled !== null && (
+                        <p className="text-fg-muted text-[10px]">
+                            Assigned role:{' '}
+                            <span className="text-fg font-mono">
+                                {current.labelled.role ?? 'none'}
+                            </span>
+                        </p>
+                    )}
+                    {current.labelError && (
+                        <p className="text-fg-muted text-[10px]">
+                            Role classification note: {current.labelError}
+                        </p>
+                    )}
+                    <FormattedExplanation text={current.body} byPath={byPath} paths={paths} />
+                    <p className="text-fg-muted border-line border-t pt-2 text-[10px]">
+                        Tracing:{' '}
+                        {current.tracing.on
+                            ? `on (${current.tracing.project})`
+                            : `off (${current.tracing.reason})`}
+                    </p>
+                </>
+            )}
+        </div>
+    );
+}
+
+// Renders the constrained formatting allowed by prompts.ts: plain paragraphs,
+// "- " bullet lists, **bold**, and `inline code` (turning repo paths into map links).
+function FormattedExplanation({
+    text,
+    byPath,
+    paths,
+}: {
+    text: string;
+    byPath: ReadonlyMap<string, ParsedFile>;
+    paths: PathActions;
+}) {
+    const blocks = text.split(/\n{2,}/);
+    return (
+        <div className="space-y-2 leading-relaxed">
+            {blocks.map((block, idx) => {
+                const lines = block.split('\n');
+                const isBulletList = lines.every((l) => l.trimStart().startsWith('- '));
+                if (isBulletList) {
+                    return (
+                        <ul key={idx} className="list-disc space-y-1 pl-4">
+                            {lines.map((line, i) => (
+                                <li key={i}>
+                                    {renderInline(line.trimStart().slice(2), byPath, paths)}
+                                </li>
+                            ))}
+                        </ul>
+                    );
+                }
+                return (
+                    <p key={idx} className="break-words">
+                        {lines.map((line, i) => (
+                            <span key={i}>
+                                {i > 0 && <br />}
+                                {renderInline(line, byPath, paths)}
+                            </span>
+                        ))}
+                    </p>
+                );
+            })}
+        </div>
+    );
+}
+
+function renderInline(
+    input: string,
+    byPath: ReadonlyMap<string, ParsedFile>,
+    paths: PathActions,
+): ReactNode[] {
+    const parts = input.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
+    return parts.filter(Boolean).map((part, i) => {
+        if (part.startsWith('`') && part.endsWith('`')) {
+            const inner = part.slice(1, -1);
+            if (byPath.has(inner)) {
+                return (
+                    <button
+                        key={i}
+                        type="button"
+                        onClick={() => paths.onReveal(inner)}
+                        onMouseEnter={() => paths.onHover({ kind: 'file', path: inner })}
+                        onMouseLeave={() => paths.onHover(null)}
+                        className="bg-raised text-accent hover:bg-accent/15 rounded-[2px] px-1 py-0.5 font-mono text-[10px] underline"
+                    >
+                        {inner}
+                    </button>
+                );
+            }
+            return (
+                <code key={i} className="bg-raised rounded-[2px] px-1 py-0.5 font-mono text-[10px]">
+                    {inner}
+                </code>
+            );
+        }
+        if (part.startsWith('**') && part.endsWith('**')) {
+            return (
+                <strong key={i} className="font-semibold">
+                    {part.slice(2, -2)}
+                </strong>
+            );
+        }
+        return <span key={i}>{part}</span>;
+    });
+}
 
 // ── Nothing selected ─────────────────────────────────────────────────────────
 
@@ -526,13 +858,14 @@ function PathTitle({ path, paths }: { path: string; paths: PathActions }) {
 
 function FileStructure(props: {
     file: ParsedFile;
+    modelRole: ModelRole | null;
     edges: Edge[];
     graph: Adjacency;
     walk: Direction | null;
     onWalk: (walk: Direction | null) => void;
     paths: PathActions;
 }) {
-    const { file, edges, graph, walk, onWalk, paths } = props;
+    const { file, modelRole, edges, graph, walk, onWalk, paths } = props;
     const { imports, importedBy } = useMemo(
         () => neighboursOf(edges, file.path),
         [edges, file.path],
@@ -548,6 +881,14 @@ function FileStructure(props: {
                         {categoryLabel(category)}
                     </span>
                 </Fact>
+                {(file.role || modelRole) && (
+                    <Fact label="Role">
+                        <span className="font-mono">{file.role ?? modelRole}</span>
+                        {!file.role && modelRole && (
+                            <span className="text-fg-muted ml-1 text-[10px]">(model)</span>
+                        )}
+                    </Fact>
+                )}
                 <Fact label="Folder">
                     <span className="font-mono break-all">{file.module}</span>
                 </Fact>
@@ -735,16 +1076,23 @@ function EdgeMarks({ neighbour }: { neighbour: Neighbour }) {
 
 function GroupStructure({
     files,
+    modelRoles,
     fan,
 }: {
     files: string[];
+    modelRoles: Record<string, ModelRole>;
     fan: { fanIn: number; fanOut: number };
 }) {
     const kinds = useMemo(() => countByCategory(files), [files]);
+    const labelledCount = useMemo(
+        () => files.filter((p) => Boolean(modelRoles[p])).length,
+        [files, modelRoles],
+    );
     return (
         <>
             <dl className="border-line grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 border-b px-3 py-2 text-[11px]">
                 <Fact label="Files">{files.length}</Fact>
+                <Fact label="Model roles">{labelledCount}</Fact>
                 <Fact label="Imported from outside by">
                     <span className="text-incoming">{fan.fanIn}</span>{' '}
                     {fan.fanIn === 1 ? 'file' : 'files'}

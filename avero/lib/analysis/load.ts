@@ -1,6 +1,12 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { validateParseResult } from '../parser/contract.ts';
-import { SCHEMA_VERSION, type ParseResult } from '../parser/types.ts';
+import {
+    SCHEMA_VERSION,
+    type Coverage,
+    type ParseResult,
+    type StatusCounts,
+} from '../parser/types.ts';
+import { isModelRole, type ModelRole } from '../roles.ts';
 import type { Database } from '../supabase/database.types.ts';
 
 type Db = SupabaseClient<Database>;
@@ -14,10 +20,14 @@ const PAGE = 1000;
 // output file was: an edge to a file that isn't there, or counts that don't
 // add up, fail by field instead of drawing. Reads with the caller's client,
 // so the policies decide whether any of it comes back.
+//
+// A file's role in the parse result is convention's alone. Roles the model
+// gave come back separately, so nothing downstream can mistake a label for a
+// fact the parser established.
 export async function loadStoredAnalysis(
     db: Db,
     analysis: { id: string; label: string; coverage: unknown; projects: unknown },
-): Promise<ParseResult> {
+): Promise<{ result: ParseResult; modelRoles: Record<string, ModelRole> }> {
     const files = await readAll((from, to) =>
         db
             .from('files')
@@ -36,6 +46,7 @@ export async function loadStoredAnalysis(
             .order('id')
             .range(from, to),
     );
+
     const routes = await readAll((from, to) =>
         db
             .from('routes')
@@ -48,13 +59,20 @@ export async function loadStoredAnalysis(
     const pathOf = new Map(files.map((f) => [f.id, f.path]));
     const parsed = files.filter((f) => f.skip_reason === null);
     const skipped = files.filter((f) => f.skip_reason !== null);
-    const coverage =
-        typeof analysis.coverage === 'object' && analysis.coverage !== null
-            ? analysis.coverage
-            : {};
-    const coverageFiles: unknown = Reflect.get(coverage, 'files');
 
-    return validateParseResult({
+    const modelRoles: Record<string, ModelRole> = {};
+    for (const f of parsed) {
+        const role = f.file_roles[0];
+        if (role?.source !== 'model') continue;
+        if (!isModelRole(role.role)) {
+            throw new Error(
+                `Stored model role "${role.role}" on ${f.path} isn't one a model may give`,
+            );
+        }
+        modelRoles[f.path] = role.role;
+    }
+
+    const result = validateParseResult({
         schemaVersion: SCHEMA_VERSION,
         root: analysis.label,
         projects: analysis.projects,
@@ -68,7 +86,8 @@ export async function loadStoredAnalysis(
                 fanIn: f.fan_in,
                 fanOut: f.fan_out,
                 reachedBy: f.reached_by,
-                role: f.file_roles.find((r) => r.source === 'convention')?.role ?? null,
+                // One row at most: file_id is unique in file_roles.
+                role: f.file_roles[0]?.source === 'convention' ? f.file_roles[0].role : null,
                 exports: f.exports,
             }))
             .sort((a, b) => a.path.localeCompare(b.path)),
@@ -82,32 +101,101 @@ export async function loadStoredAnalysis(
         })),
         routes: routes
             .map((r) => ({
-                file: pathOf.get(r.file_id) ?? '',
+                file: pathOf.get(r.file_id),
                 method: r.method,
                 pattern: r.path,
                 line: r.line,
             }))
             .sort(
                 (a, b) =>
-                    a.file.localeCompare(b.file) ||
-                    a.line - b.line ||
+                    a.pattern.localeCompare(b.pattern) ||
                     a.method.localeCompare(b.method) ||
-                    a.pattern.localeCompare(b.pattern),
+                    (a.file ?? '').localeCompare(b.file ?? ''),
             ),
-        coverage: {
-            ...coverage,
-            files: {
-                ...(typeof coverageFiles === 'object' && coverageFiles !== null
-                    ? coverageFiles
-                    : {}),
-                skippedFiles: skipped
-                    .map((f) => ({ path: f.path, reason: f.skip_reason, detail: f.skip_detail }))
-                    .sort((a, b) => a.path.localeCompare(b.path)),
-            },
-        },
+        coverage: buildCoverage(analysis.coverage, parsed.length, skipped),
         // Config problems aren't stored; nothing on the map reads them.
         configs: [],
     });
+    return { result, modelRoles };
+}
+
+function buildCoverage(
+    raw: unknown,
+    parsedCount: number,
+    skipped: { path: string; skip_reason: string | null; skip_detail: string | null }[],
+): Coverage {
+    const cov = asRecord(raw);
+    const rawFiles = asRecord(cov.files);
+    const rawImports = asRecord(cov.imports);
+    const rawByKind = asRecord(rawImports.byKind);
+    const rawExternal = asRecord(rawImports.external);
+    const rawRoutes = asRecord(cov.routes);
+
+    const skippedCount = nonNegInt(rawFiles.skipped, skipped.length);
+
+    return {
+        files: {
+            found: nonNegInt(rawFiles.found, parsedCount + skippedCount),
+            parsed: parsedCount,
+            skipped: skippedCount,
+            skippedFiles: Array.isArray(rawFiles.skippedFiles)
+                ? rawFiles.skippedFiles
+                : skipped
+                      .map((f) => ({
+                          path: f.path,
+                          reason: f.skip_reason,
+                          detail: f.skip_detail ?? '',
+                      }))
+                      .sort((a, b) => a.path.localeCompare(b.path)),
+            excludedDirectories: Array.isArray(rawFiles.excludedDirectories)
+                ? rawFiles.excludedDirectories
+                : [],
+        },
+        imports: {
+            total: buildStatusCounts(rawImports.total),
+            byKind: {
+                import: buildStatusCounts(rawByKind.import),
+                're-export': buildStatusCounts(rawByKind['re-export']),
+                'dynamic-import': buildStatusCounts(rawByKind['dynamic-import']),
+                require: buildStatusCounts(rawByKind.require),
+            },
+            external: {
+                package: nonNegInt(rawExternal.package, 0),
+                builtin: nonNegInt(rawExternal.builtin, 0),
+                'outside-root': nonNegInt(rawExternal['outside-root'], 0),
+            },
+            excluded: asRecord(rawImports.excluded) as Coverage['imports']['excluded'],
+            unresolvedByReason: asRecord(
+                rawImports.unresolvedByReason,
+            ) as Coverage['imports']['unresolvedByReason'],
+            unresolved: Array.isArray(rawImports.unresolved) ? rawImports.unresolved : [],
+        },
+        routes: {
+            omitted: Array.isArray(rawRoutes.omitted) ? rawRoutes.omitted : [],
+            withheld: Array.isArray(rawRoutes.withheld) ? rawRoutes.withheld : [],
+        },
+    };
+}
+
+function buildStatusCounts(raw: unknown): StatusCounts {
+    const o = asRecord(raw);
+    return {
+        seen: nonNegInt(o.seen, 0),
+        internal: nonNegInt(o.internal, 0),
+        external: nonNegInt(o.external, 0),
+        excluded: nonNegInt(o.excluded, 0),
+        unresolved: nonNegInt(o.unresolved, 0),
+    };
+}
+
+function nonNegInt(value: unknown, fallback: number): number {
+    return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : fallback;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
+        ? (value as Record<string, unknown>)
+        : {};
 }
 
 export async function readAll<T>(

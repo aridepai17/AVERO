@@ -12,7 +12,7 @@ import {
 import '@xyflow/react/dist/base.css';
 import { useEffect, useMemo, useRef } from 'react';
 import type { Folding } from '@/lib/graph/fold';
-import { UNCLASSIFIED } from '@/lib/roles';
+import { UNCLASSIFIED, type ModelRole } from '@/lib/roles';
 import {
     categoryFocus,
     endpointKey,
@@ -52,6 +52,7 @@ export type MapControl = {
     /** Changes whenever an open should refit the view to the new layout. */
     refit: number;
     category: string | null;
+    modelRoles?: Record<string, ModelRole>;
     onOpen: (id: string) => void;
     onClose: (id: string) => void;
     onSelectFile: (path: string) => void;
@@ -77,6 +78,7 @@ function MapCanvas({
     hover,
     refit,
     category,
+    modelRoles = {},
     onOpen,
     onClose,
     onSelectFile,
@@ -92,8 +94,8 @@ function MapCanvas({
     const lit = useMemo(() => highlightFor(view, edges, selection), [view, edges, selection]);
     const hovered = useMemo(() => hoverEndpoint(view, hover), [view, hover]);
     const categoryByPath = useMemo(
-        () => new Map(files.map((f) => [f.path, f.role ?? UNCLASSIFIED])),
-        [files],
+        () => new Map(files.map((f) => [f.path, f.role ?? modelRoles[f.path] ?? UNCLASSIFIED])),
+        [files, modelRoles],
     );
     const focus = useMemo(
         () => categoryFocus(view, category, categoryByPath),

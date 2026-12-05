@@ -1,20 +1,22 @@
 import type { ParsedFile } from '@/lib/parser/types';
-import { railCategories, railLabel } from '@/lib/roles';
+import { railCategories, railLabel, type ModelRole } from '@/lib/roles';
 
 export function CategoryRail({
     files,
+    modelRoles = {},
     frameworks,
     active,
     onToggle,
 }: {
     files: readonly ParsedFile[];
+    modelRoles?: Record<string, ModelRole>;
     frameworks: readonly string[];
     active: string | null;
     onToggle: (category: string) => void;
 }) {
     const categories = railCategories(
         frameworks,
-        files.map((f) => f.role),
+        files.map((f) => f.role ?? modelRoles[f.path] ?? null),
     );
 
     return (

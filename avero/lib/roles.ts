@@ -126,3 +126,24 @@ export function railCategories(
 function isFramework(name: string): name is Framework {
     return Object.hasOwn(FRAMEWORK_ROLES, name);
 }
+
+/**
+ * The only roles the model may assign to files no convention identified.
+ * Structural roles (page-route, api-endpoint, controller, etc.) stay owned
+ * by convention so the model can never alter the route table or entry points.
+ */
+export const MODEL_ROLES = [
+    'service',
+    'repository',
+    'model',
+    'util',
+    'config',
+    'component',
+    'hook',
+] as const satisfies readonly Role[];
+
+export type ModelRole = (typeof MODEL_ROLES)[number];
+
+export function isModelRole(value: string): value is ModelRole {
+    return (MODEL_ROLES as readonly string[]).includes(value);
+}

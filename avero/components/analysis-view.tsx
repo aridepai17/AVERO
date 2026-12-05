@@ -12,20 +12,25 @@ import type { Selection } from '@/lib/graph/highlight';
 import type { Direction } from '@/lib/graph/reach';
 import { clampOffset, groupId, MAX_ROWS, rankGroupFiles } from '@/lib/graph/view';
 import type { Coverage, Edge, ParsedFile, Route } from '@/lib/parser/types';
+import type { ModelRole } from '@/lib/roles';
 
 type CenterTab = 'map' | 'routes';
 
 export function AnalysisView({
+    analysisId,
     files,
     edges,
     routes,
     coverage,
+    modelRoles = {},
     repository,
 }: {
+    analysisId?: string;
     files: ParsedFile[];
     edges: Edge[];
     routes: Route[];
     coverage: Coverage;
+    modelRoles?: Record<string, ModelRole>;
     repository: RepositoryFacts;
 }) {
     const folding = useMemo(() => foldDirectories(files), [files]);
@@ -34,8 +39,19 @@ export function AnalysisView({
         () => repository.projects.map((p) => p.adapter),
         [repository.projects],
     );
+    const [liveModelRoles, setLiveModelRoles] = useState<Record<string, ModelRole>>({});
+    const effectiveModelRoles = useMemo(
+        () => ({ ...modelRoles, ...liveModelRoles }),
+        [modelRoles, liveModelRoles],
+    );
+
+    const handleLabelled = useCallback((path: string, role: ModelRole | null) => {
+        if (!role) return;
+        setLiveModelRoles((prev) => (prev[path] === role ? prev : { ...prev, [path]: role }));
+    }, []);
+
     const [centerTab, setCenterTab] = useState<CenterTab>('map');
-    const [open, setOpen] = useState<Map<string, number>>(() => new Map());
+    const [open, setOpen] = useState<ReadonlyMap<string, number>>(() => new Map());
     const [selection, setSelection] = useState<Selection>(null);
     const [hover, setHover] = useState<Selection>(null);
     const [tab, setTab] = useState<Tab>('structure');
@@ -133,6 +149,7 @@ export function AnalysisView({
             rail={
                 <CategoryRail
                     files={files}
+                    modelRoles={effectiveModelRoles}
                     frameworks={frameworks}
                     active={category}
                     onToggle={handleToggleCategory}
@@ -189,6 +206,7 @@ export function AnalysisView({
                                     hover={hover}
                                     refit={refit}
                                     category={category}
+                                    modelRoles={effectiveModelRoles}
                                     onOpen={handleOpen}
                                     onClose={handleClose}
                                     onSelectFile={handleSelectFile}
@@ -217,10 +235,13 @@ export function AnalysisView({
             }
             detail={
                 <DetailPane
+                    analysisId={analysisId}
                     files={files}
                     byPath={byPath}
                     edges={edges}
                     folding={folding}
+                    modelRoles={effectiveModelRoles}
+                    onLabelled={handleLabelled}
                     repository={repository}
                     selection={selection}
                     hover={hover}
