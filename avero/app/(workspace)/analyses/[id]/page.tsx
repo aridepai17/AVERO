@@ -21,15 +21,20 @@ export default async function AnalysisPage({ params }: PageProps<'/analyses/[id]
     if (!loaded) notFound();
 
     if (loaded.kind === 'map') {
-        const { result, header } = loaded;
+        const {
+            stored: { result, modelRoles },
+            header,
+        } = loaded;
         return (
             <div className="flex h-full flex-col">
                 <AnalysisHeader {...header} />
                 <AnalysisView
+                    analysisId={header.analysisId}
                     files={result.files}
                     edges={result.edges}
                     coverage={result.coverage}
                     routes={result.routes}
+                    modelRoles={modelRoles}
                     repository={{
                         name: header.repository.name,
                         projects: result.projects,
@@ -73,7 +78,7 @@ type Loaded =
     | {
           kind: 'map';
           header: ComponentProps<typeof AnalysisHeader>;
-          result: Awaited<ReturnType<typeof loadStoredAnalysis>>;
+          stored: Awaited<ReturnType<typeof loadStoredAnalysis>>;
       }
     | { kind: 'outdated'; header: ComponentProps<typeof AnalysisHeader> }
     | { kind: 'progress'; props: ComponentProps<typeof AnalysisProgress> };
@@ -96,13 +101,13 @@ async function loadAnalysis(id: string): Promise<Loaded | null> {
     if (analysis.status === 'complete' && analysis.commit_sha) {
         const header = { analysisId: analysis.id, repository, commitSha: analysis.commit_sha };
         if (analysis.schema_version !== SCHEMA_VERSION) return { kind: 'outdated', header };
-        const result = await loadStoredAnalysis(supabase, {
+        const stored = await loadStoredAnalysis(supabase, {
             id: analysis.id,
             label: `${repository.owner}/${repository.name}`,
             coverage: analysis.coverage,
             projects: analysis.detected_projects,
         });
-        return { kind: 'map', result, header };
+        return { kind: 'map', stored, header };
     }
 
     // Stale is a fact about the moment of the request, worked out once here.
