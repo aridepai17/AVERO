@@ -5,26 +5,36 @@ import { CategoryRail } from '@/components/category-rail';
 import { CoverageBanner } from '@/components/coverage-banner';
 import { DetailPane, type RepositoryFacts, type Tab } from '@/components/detail-pane';
 import { DependencyMap } from '@/components/map/dependency-map';
+import { RoutesTable } from '@/components/routes-table';
 import { Shell } from '@/components/shell';
 import { foldDirectories } from '@/lib/graph/fold';
 import type { Selection } from '@/lib/graph/highlight';
 import type { Direction } from '@/lib/graph/reach';
 import { clampOffset, groupId, MAX_ROWS, rankGroupFiles } from '@/lib/graph/view';
-import type { Coverage, Edge, ParsedFile } from '@/lib/parser/types';
+import type { Coverage, Edge, ParsedFile, Route } from '@/lib/parser/types';
+
+type CenterTab = 'map' | 'routes';
 
 export function AnalysisView({
     files,
     edges,
+    routes,
     coverage,
     repository,
 }: {
     files: ParsedFile[];
     edges: Edge[];
+    routes: Route[];
     coverage: Coverage;
     repository: RepositoryFacts;
 }) {
     const folding = useMemo(() => foldDirectories(files), [files]);
     const byPath = useMemo(() => new Map(files.map((f) => [f.path, f])), [files]);
+    const frameworks = useMemo(
+        () => repository.projects.map((p) => p.adapter),
+        [repository.projects],
+    );
+    const [centerTab, setCenterTab] = useState<CenterTab>('map');
     const [open, setOpen] = useState<Map<string, number>>(() => new Map());
     const [selection, setSelection] = useState<Selection>(null);
     const [hover, setHover] = useState<Selection>(null);
@@ -70,7 +80,7 @@ export function AnalysisView({
         );
     }, []);
 
-    const handleReveal = useCallback(
+    const revealFile = useCallback(
         (path: string) => {
             setSelection({ kind: 'file', path });
             setHover(null);
@@ -101,6 +111,14 @@ export function AnalysisView({
         [folding, byPath],
     );
 
+    const handleReveal = useCallback(
+        (path: string) => {
+            setCenterTab('map');
+            revealFile(path);
+        },
+        [revealFile],
+    );
+
     const handleScroll = useCallback((id: string, offset: number) => {
         setOpen((prev) => (prev.has(id) ? new Map(prev).set(id, offset) : prev));
     }, []);
@@ -109,28 +127,75 @@ export function AnalysisView({
 
     return (
         <Shell
-            rail={<CategoryRail files={files} active={category} onToggle={handleToggleCategory} />}
+            rail={
+                <CategoryRail
+                    files={files}
+                    frameworks={frameworks}
+                    active={category}
+                    onToggle={handleToggleCategory}
+                />
+            }
             map={
                 <div className="absolute inset-0 flex flex-col">
-                    <CoverageBanner coverage={coverage} />
-                    <div className="relative min-h-0 flex-1">
-                        <DependencyMap
-                            files={files}
-                            edges={edges}
-                            folding={folding}
-                            open={open}
-                            selection={selection}
-                            hover={hover}
-                            refit={refit}
-                            category={category}
-                            onOpen={handleOpen}
-                            onClose={handleClose}
-                            onSelectFile={handleSelectFile}
-                            onScroll={handleScroll}
-                            onHover={setHover}
-                            onDeselect={handleDeselect}
-                        />
+                    <div className="flex h-8 shrink-0 items-center gap-4 border-b px-4 text-xs">
+                        <button
+                            type="button"
+                            aria-pressed={centerTab === 'map'}
+                            onClick={() => setCenterTab('map')}
+                            className={`flex h-full items-center ${
+                                centerTab === 'map'
+                                    ? 'shadow-[inset_0_-2px_0_var(--accent)]'
+                                    : 'text-fg-muted hover:text-fg'
+                            }`}
+                        >
+                            Map
+                        </button>
+                        <button
+                            type="button"
+                            aria-pressed={centerTab === 'routes'}
+                            onClick={() => setCenterTab('routes')}
+                            className={`flex h-full items-center gap-1.5 ${
+                                centerTab === 'routes'
+                                    ? 'shadow-[inset_0_-2px_0_var(--accent)]'
+                                    : 'text-fg-muted hover:text-fg'
+                            }`}
+                        >
+                            <span>Routes</span>
+                            <span className="text-fg-muted tabular-nums">{routes.length}</span>
+                        </button>
                     </div>
+
+                    {centerTab === 'map' ? (
+                        <>
+                            <CoverageBanner coverage={coverage} />
+                            <div className="relative min-h-0 flex-1">
+                                <DependencyMap
+                                    files={files}
+                                    edges={edges}
+                                    folding={folding}
+                                    open={open}
+                                    selection={selection}
+                                    hover={hover}
+                                    refit={refit}
+                                    category={category}
+                                    onOpen={handleOpen}
+                                    onClose={handleClose}
+                                    onSelectFile={handleSelectFile}
+                                    onScroll={handleScroll}
+                                    onHover={setHover}
+                                    onDeselect={handleDeselect}
+                                />
+                            </div>
+                        </>
+                    ) : (
+                        <RoutesTable
+                            routes={routes}
+                            coverage={coverage.routes}
+                            selectedPath={selection?.kind == 'file' ? selection.path : null}
+                            onSelectFile={handleReveal}
+                            onHover={setHover}
+                        />
+                    )}
                 </div>
             }
             detail={
