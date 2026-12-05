@@ -1,5 +1,6 @@
 'use client';
 
+import { useState } from 'react';
 import type { Selection } from '@/lib/graph/highlight';
 import type { Coverage, Route } from '@/lib/parser/types';
 
@@ -16,6 +17,8 @@ export function RoutesTable({
     onSelectFile: (path: string) => void;
     onHover: (hover: Selection) => void;
 }) {
+    const [activeRoute, setActiveRoute] = useState<{ file: string; key: string } | null>(null);
+
     return (
         <div className="min-h-0 flex-1 overflow-auto text-xs">
             <div className="text-fg-muted border-b px-4 py-2 text-[11px]">
@@ -47,23 +50,41 @@ export function RoutesTable({
                     </thead>
                     <tbody className="divide-y">
                         {routes.map((route) => {
-                            const selected = selectedPath === route.file;
+                            const routeKey = `${route.file}:${route.line}:${route.method}:${route.pattern}`;
+                            const selected =
+                                selectedPath === route.file &&
+                                (activeRoute?.file === route.file
+                                    ? activeRoute.key === routeKey
+                                    : true);
                             return (
                                 <tr
-                                    key={`${route.file}:${route.line}:${route.method}:${route.pattern}`}
-                                    aria-selected={selected}
-                                    onClick={() => onSelectFile(route.file)}
+                                    key={routeKey}
                                     onMouseEnter={() => onHover({ kind: 'file', path: route.file })}
                                     onMouseLeave={() => onHover(null)}
-                                    className={`cursor-pointer ${
-                                        selected ? 'bg-accent/15' : 'hover:bg-raised'
-                                    }`}
+                                    className={selected ? 'bg-accent/15' : 'hover:bg-raised'}
                                 >
                                     <td className="px-4 py-2 font-mono text-[11px]">
                                         {route.method}
                                     </td>
                                     <td className="px-4 py-2 font-mono text-[11px]">
-                                        {route.pattern}
+                                        <button
+                                            type="button"
+                                            aria-pressed={selected}
+                                            onClick={() => {
+                                                setActiveRoute({
+                                                    file: route.file,
+                                                    key: routeKey,
+                                                });
+                                                onSelectFile(route.file);
+                                            }}
+                                            onFocus={() =>
+                                                onHover({ kind: 'file', path: route.file })
+                                            }
+                                            onBlur={() => onHover(null)}
+                                            className="w-full cursor-pointer text-left hover:underline focus-visible:underline focus-visible:outline-none"
+                                        >
+                                            {route.pattern}
+                                        </button>
                                     </td>
                                     <td className="text-fg-muted px-4 py-2 font-mono text-[11px] tabular-nums">
                                         {route.file}:{route.line}
