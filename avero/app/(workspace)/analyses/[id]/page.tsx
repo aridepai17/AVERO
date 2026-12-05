@@ -29,12 +29,13 @@ export default async function AnalysisPage({ params }: PageProps<'/analyses/[id]
                     files={result.files}
                     edges={result.edges}
                     coverage={result.coverage}
+                    routes={result.routes}
                     repository={{
                         name: header.repository.name,
                         projects: result.projects,
                         skipped: result.coverage.files.skipped,
                         unresolved: result.coverage.imports.total.unresolved,
-                        routes: 0,
+                        routes: result.routes.length,
                     }}
                 />
             </div>
