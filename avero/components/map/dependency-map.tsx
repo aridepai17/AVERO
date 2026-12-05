@@ -11,8 +11,8 @@ import {
 } from '@xyflow/react';
 import '@xyflow/react/dist/base.css';
 import { useEffect, useMemo, useRef } from 'react';
-import { categoryOf } from '@/lib/graph/categories';
 import type { Folding } from '@/lib/graph/fold';
+import { UNCLASSIFIED } from '@/lib/roles';
 import {
     categoryFocus,
     endpointKey,
@@ -92,7 +92,7 @@ function MapCanvas({
     const lit = useMemo(() => highlightFor(view, edges, selection), [view, edges, selection]);
     const hovered = useMemo(() => hoverEndpoint(view, hover), [view, hover]);
     const categoryByPath = useMemo(
-        () => new Map(files.map((f) => [f.path, categoryOf(f.path)])),
+        () => new Map(files.map((f) => [f.path, f.role ?? UNCLASSIFIED])),
         [files],
     );
     const focus = useMemo(
