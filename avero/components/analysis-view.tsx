@@ -51,7 +51,7 @@ export function AnalysisView({
     }, []);
 
     const [centerTab, setCenterTab] = useState<CenterTab>('map');
-    const [open, setOpen] = useState<Map<string, number>>(() => new Map());
+    const [open, setOpen] = useState<ReadonlyMap<string, number>>(() => new Map());
     const [selection, setSelection] = useState<Selection>(null);
     const [hover, setHover] = useState<Selection>(null);
     const [tab, setTab] = useState<Tab>('structure');
@@ -206,6 +206,7 @@ export function AnalysisView({
                                     hover={hover}
                                     refit={refit}
                                     category={category}
+                                    modelRoles={effectiveModelRoles}
                                     onOpen={handleOpen}
                                     onClose={handleClose}
                                     onSelectFile={handleSelectFile}
