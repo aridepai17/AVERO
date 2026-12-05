@@ -44,10 +44,11 @@ export function AnalysisView({
     const [category, setCategory] = useState<string | null>(null);
     const [refit, setRefit] = useState(0);
 
-    const handleToggleCategory = useCallback(
-        (c: string) => setCategory((prev) => (prev === c ? null : c)),
-        [],
-    );
+    const handleToggleCategory = useCallback((c: string) => {
+        setCategory((prev) => (prev === c ? null : c));
+        setSelection(null);
+        setCenterTab('map');
+    }, []);
 
     const handleOpen = useCallback((id: string) => {
         setOpen((prev) => new Map(prev).set(id, 0));
@@ -75,6 +76,7 @@ export function AnalysisView({
     );
 
     const handleSelectFile = useCallback((path: string) => {
+        setCategory(null);
         setSelection((prev) =>
             prev?.kind === 'file' && prev.path === path ? null : { kind: 'file', path },
         );
@@ -83,6 +85,7 @@ export function AnalysisView({
     const revealFile = useCallback(
         (path: string) => {
             setSelection({ kind: 'file', path });
+            setCategory(null);
             setHover(null);
 
             const dir = folding.groupOf.get(path);
@@ -168,10 +171,11 @@ export function AnalysisView({
                     <div className="relative min-h-0 flex-1">
                         <div
                             aria-hidden={centerTab !== 'map'}
+                            inert={centerTab !== 'map'}
                             className={
                                 centerTab === 'map'
                                     ? 'flex h-full flex-col'
-                                    : 'pointer-events-none invisible absolute inset-0 flex flex-col'
+                                    : 'pointer-events-none absolute inset-0 flex flex-col opacity-0'
                             }
                         >
                             <CoverageBanner coverage={coverage} />
