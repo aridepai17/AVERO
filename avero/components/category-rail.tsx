@@ -1,17 +1,22 @@
-import { categoryLabel, countByCategory } from '@/lib/graph/categories';
 import type { ParsedFile } from '@/lib/parser/types';
+import { railCategories, railLabel } from '@/lib/roles';
 import { CategorySwatch } from './map/swatch';
 
 export function CategoryRail({
     files,
+    frameworks,
     active,
     onToggle,
 }: {
     files: readonly ParsedFile[];
+    frameworks: readonly string[];
     active: string | null;
     onToggle: (category: string) => void;
 }) {
-    const categories = countByCategory(files.map((f) => f.path));
+    const categories = railCategories(
+        frameworks,
+        files.map((f) => f.role),
+    );
 
     return (
         <div className="py-2">
@@ -19,14 +24,14 @@ export function CategoryRail({
                 Categories <span className="tabular-nums">· {files.length} files</span>
             </h2>
             <ul>
-                {categories.map(({ category, count }) => {
-                    const on = active === category;
+                {categories.map(({ key, count }) => {
+                    const on = active === key;
                     return (
-                        <li key={category}>
+                        <li key={key}>
                             <button
                                 type="button"
                                 aria-pressed={on}
-                                onClick={() => onToggle(category)}
+                                onClick={() => onToggle(key)}
                                 className={`flex h-6 w-full items-center gap-2 px-3 text-left text-xs ${
                                     on
                                         ? 'bg-accent/15 shadow-[inset_2px_0_0_var(--accent)]'
@@ -35,9 +40,9 @@ export function CategoryRail({
                                           : 'hover:bg-raised'
                                 }`}
                             >
-                                <CategorySwatch category={category} />
-                                <span className="flex-1 truncate font-mono text-[11px]">
-                                    {categoryLabel(category)}
+                                <CategorySwatch category={key} />
+                                <span className="flex-1 truncate text-[11px]">
+                                    {railLabel(key)}
                                 </span>
                                 <span className="text-fg-muted tabular-nums">{count}</span>
                             </button>
