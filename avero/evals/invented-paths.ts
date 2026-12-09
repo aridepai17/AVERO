@@ -5,17 +5,65 @@ import './env.ts';
 import { Client } from 'langsmith';
 import { assertEvalEnv, requireEnv } from './env.ts';
 
-const PATH_SEGMENT = '[A-Za-z0-9_.()\\[\\]-]+';
+const DIR_SEGMENT =
+    '(?:\\([A-Za-z0-9_.-]+\\)|\\[{1,2}(?:\\.\\.\\.)?[A-Za-z0-9_.-]+\\]{1,2}|[A-Za-z0-9_-][A-Za-z0-9_.-]*)';
 const FILE_EXT =
     '(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|py|go|rs|java|kt|rb|php|cs|cpp|c|h|hpp|swift|sql|json|yaml|yml|toml|md|css|scss|html)';
+const FILE_SEGMENT = `[A-Za-z0-9_-][A-Za-z0-9_.-]*\\.${FILE_EXT}`;
 
 // Matches root files (e.g. missing.ts) and nested/Next.js paths
-// (e.g. app/(workspace)/analyses/[id]/actions.ts), while avoiding
-// matching a trailing slice of a longer path or prose pairs like and/or.
+// (e.g. app/(workspace)/analyses/[id]/actions.ts), allowing trailing
+// sentence punctuation while avoiding partial trailing path matches.
 const FILE_PATH_PATTERN = new RegExp(
-    `(?<![A-Za-z0-9_./()\\[\\]-])(${PATH_SEGMENT}(?:\\/${PATH_SEGMENT})*\\.${FILE_EXT})(?![A-Za-z0-9_./()\\[\\]-])`,
+    `(?<![A-Za-z0-9_./\\[\\]-])((?:${DIR_SEGMENT}\\/)*${FILE_SEGMENT})(?![A-Za-z0-9_/-]|\\.[A-Za-z0-9_-])`,
     'g',
 );
+
+const KNOWN_JS_FRAMEWORKS = new Set([
+    'alpine.js',
+    'angular.js',
+    'babylon.js',
+    'backbone.js',
+    'bun.js',
+    'chart.js',
+    'd3.js',
+    'day.js',
+    'deno.js',
+    'electron.js',
+    'ember.js',
+    'express.js',
+    'fabric.js',
+    'gatsby.js',
+    'handlebars.js',
+    'highlight.js',
+    'impress.js',
+    'lodash.js',
+    'moment.js',
+    'mustache.js',
+    'nest.js',
+    'next.js',
+    'node.js',
+    'nuxt.js',
+    'p5.js',
+    'pdf.js',
+    'pixi.js',
+    'prism.js',
+    'react.js',
+    'remix.js',
+    'require.js',
+    'reveal.js',
+    'solid.js',
+    'svelte.js',
+    'system.js',
+    'three.js',
+    'tone.js',
+    'underscore.js',
+    'vue.js',
+]);
+
+function isFrameworkName(candidate: string): boolean {
+    return !candidate.includes('/') && KNOWN_JS_FRAMEWORKS.has(candidate.toLowerCase());
+}
 
 export type GroundedPathResult = {
     mentioned: string[];
@@ -26,7 +74,10 @@ export type GroundedPathResult = {
 export function extractMentionedPaths(text: string): string[] {
     const found = new Set<string>();
     for (const match of text.matchAll(FILE_PATH_PATTERN)) {
-        if (match[1]) found.add(match[1]);
+        const candidate = match[1];
+        if (candidate && !isFrameworkName(candidate)) {
+            found.add(candidate);
+        }
     }
     return [...found];
 }
@@ -193,20 +244,41 @@ function runSpliceCheck(): void {
         );
     }
 
+    const sentenceEndExplanation =
+        'This Next.js page uses lib/missing.ts. Also see (lib/missing-paren.ts) and root-missing.ts.';
+    const sentenceEndRes = checkExplanationPaths(
+        sentenceEndExplanation,
+        allowedPathsFromInput(sampleInputs),
+    );
+    console.log('Sentence-ending & parenthesized check:', sentenceEndRes);
+    if (
+        sentenceEndRes.score !== 0 ||
+        !sentenceEndRes.invented.includes('lib/missing.ts') ||
+        !sentenceEndRes.invented.includes('lib/missing-paren.ts') ||
+        !sentenceEndRes.invented.includes('root-missing.ts')
+    ) {
+        throw new Error('Expected sentence-ending and parenthesized invented paths to be caught');
+    }
+
     const validExplanation =
-        'Uses root-helper.ts, app/(workspace)/analyses/[id]/actions.ts, and app/sign-in/[[...sign-in]]/page.tsx with and/or prose.';
+        'This is a Next.js page running on Node.js with React.js; uses root-helper.ts, app/(workspace)/analyses/[id]/actions.ts, and app/sign-in/[[...sign-in]]/page.tsx.';
     const validRes = checkExplanationPaths(validExplanation, allowedPathsFromInput(sampleInputs));
-    console.log('Valid root & Next.js path check:', validRes);
+    console.log('Valid root, framework & Next.js path check:', validRes);
     if (
         validRes.score !== 1 ||
+        validRes.mentioned.includes('Next.js') ||
+        validRes.mentioned.includes('Node.js') ||
+        validRes.mentioned.includes('React.js') ||
         !validRes.mentioned.includes('root-helper.ts') ||
         !validRes.mentioned.includes('app/(workspace)/analyses/[id]/actions.ts') ||
         !validRes.mentioned.includes('app/sign-in/[[...sign-in]]/page.tsx')
     ) {
-        throw new Error('Expected valid root and Next.js paths to pass with score 1');
+        throw new Error(
+            'Expected framework names to be ignored and valid root/Next.js paths to pass with score 1',
+        );
     }
 
-    console.log('PASS: Root filenames, Next.js paths, and spliced fake paths verified.');
+    console.log('PASS: Framework names, sentence-ending paths, and Next.js paths verified.');
 }
 
 const isMainModule =
