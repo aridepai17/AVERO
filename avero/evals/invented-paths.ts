@@ -5,13 +5,17 @@ import './env.ts';
 import { Client } from 'langsmith';
 import { assertEvalEnv, requireEnv } from './env.ts';
 
-assertEvalEnv({ requireLangSmith: true });
+const PATH_SEGMENT = '[A-Za-z0-9_.()\\[\\]-]+';
+const FILE_EXT =
+    '(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|py|go|rs|java|kt|rb|php|cs|cpp|c|h|hpp|swift|sql|json|yaml|yml|toml|md|css|scss|html)';
 
-// Matches repo-relative paths like src/app/page.tsx or lib/ai/prompts.ts,
-// requiring at least one '/' and a code-like file extension so prose words
-// with slashes (e.g. "and/or", "HTTP/1.1") are not flagged.
-const FILE_PATH_PATTERN =
-    /\b([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|py|go|rs|java|kt|rb|php|cs|cpp|c|h|hpp|swift|sql|json|yaml|yml|toml|md|css|scss|html))\b/g;
+// Matches root files (e.g. missing.ts) and nested/Next.js paths
+// (e.g. app/(workspace)/analyses/[id]/actions.ts), while avoiding
+// matching a trailing slice of a longer path or prose pairs like and/or.
+const FILE_PATH_PATTERN = new RegExp(
+    `(?<![A-Za-z0-9_./()\\[\\]-])(${PATH_SEGMENT}(?:\\/${PATH_SEGMENT})*\\.${FILE_EXT})(?![A-Za-z0-9_./()\\[\\]-])`,
+    'g',
+);
 
 export type GroundedPathResult = {
     mentioned: string[];
@@ -56,8 +60,10 @@ export function allowedPathsFromInput(inputs: unknown): Set<string> {
                 if (typeof item === 'string') {
                     allowed.add(item);
                 } else if (item && typeof item === 'object') {
-                    const p = Reflect.get(item, 'path');
-                    if (typeof p === 'string') allowed.add(p);
+                    for (const prop of ['path', 'from', 'to']) {
+                        const p = Reflect.get(item, prop);
+                        if (typeof p === 'string') allowed.add(p);
+                    }
                 }
             }
         }
@@ -67,6 +73,8 @@ export function allowedPathsFromInput(inputs: unknown): Set<string> {
     collect(record.folderPath);
     collect(record.imports);
     collect(record.importedBy);
+    collect(record.incoming);
+    collect(record.outgoing);
     collect(record.files);
     collect(record.children);
     return allowed;
@@ -102,6 +110,7 @@ function runSessionId(run: unknown): string | undefined {
 }
 
 async function runLiveEvaluator(limit: number, postFeedback: boolean): Promise<void> {
+    assertEvalEnv({ requireLangSmith: true });
     const apiKey = requireEnv('LANGSMITH_API_KEY');
     const projectName = process.env.LANGSMITH_PROJECT || 'avero';
     const ls = new Client({ apiKey });
@@ -159,17 +168,45 @@ async function runLiveEvaluator(limit: number, postFeedback: boolean): Promise<v
 function runSpliceCheck(): void {
     const sampleInputs = {
         path: 'lib/ai/tasks.ts',
+        folderPath: 'app/(workspace)/analyses/[id]',
         imports: [{ path: 'lib/ai/client.ts' }, { path: 'lib/ai/prompts.ts' }],
         importedBy: [{ path: 'lib/pipeline/analyze.ts' }],
+        incoming: [
+            { from: 'app/(workspace)/analyses/[id]/actions.ts', to: 'lib/pipeline/analyze.ts' },
+        ],
+        outgoing: [{ from: 'lib/ai/tasks.ts', to: 'app/sign-in/[[...sign-in]]/page.tsx' }],
+        files: ['root-helper.ts'],
     };
+
     const splicedExplanation =
-        'Coordinates calls from lib/pipeline/analyze.ts using helpers in lib/ai/prompts.ts and lib/ai/nonexistent-hallucinated-file.ts.';
+        'Coordinates calls from lib/pipeline/analyze.ts and app/(workspace)/analyses/[id]/actions.ts, plus missing.ts and lib/ai/nonexistent-hallucinated-file.ts, using and/or and HTTP/1.1 notes.';
     const res = checkExplanationPaths(splicedExplanation, allowedPathsFromInput(sampleInputs));
     console.log('Spliced synthetic check:', res);
-    if (res.score !== 0 || !res.invented.includes('lib/ai/nonexistent-hallucinated-file.ts')) {
-        throw new Error('Expected spliced fake filename to be caught with score 0');
+    if (
+        res.score !== 0 ||
+        !res.invented.includes('lib/ai/nonexistent-hallucinated-file.ts') ||
+        !res.invented.includes('missing.ts') ||
+        res.mentioned.includes('actions.ts')
+    ) {
+        throw new Error(
+            'Expected spliced fake filenames and full Next.js path handling to match check',
+        );
     }
-    console.log('PASS: Spliced fake filename caught (score=0).');
+
+    const validExplanation =
+        'Uses root-helper.ts, app/(workspace)/analyses/[id]/actions.ts, and app/sign-in/[[...sign-in]]/page.tsx with and/or prose.';
+    const validRes = checkExplanationPaths(validExplanation, allowedPathsFromInput(sampleInputs));
+    console.log('Valid root & Next.js path check:', validRes);
+    if (
+        validRes.score !== 1 ||
+        !validRes.mentioned.includes('root-helper.ts') ||
+        !validRes.mentioned.includes('app/(workspace)/analyses/[id]/actions.ts') ||
+        !validRes.mentioned.includes('app/sign-in/[[...sign-in]]/page.tsx')
+    ) {
+        throw new Error('Expected valid root and Next.js paths to pass with score 1');
+    }
+
+    console.log('PASS: Root filenames, Next.js paths, and spliced fake paths verified.');
 }
 
 const isMainModule =
