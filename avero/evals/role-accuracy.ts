@@ -137,6 +137,12 @@ async function main(): Promise<void> {
 
     const accuracy = evaluated > 0 ? (correct / evaluated) * 100 : 0;
     console.log(`\nRole accuracy: ${correct}/${evaluated} (${accuracy.toFixed(1)}%)`);
+
+    if (evaluated < MIN_DATASET_SIZE && !allowSmall) {
+        throw new Error(
+            `Only ${evaluated} files were evaluated; need at least ${MIN_DATASET_SIZE} (or pass --allow-small for a smoke run).`,
+        );
+    }
 }
 
 await main();
