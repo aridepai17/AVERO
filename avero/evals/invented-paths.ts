@@ -5,15 +5,16 @@ import './env.ts';
 import { Client } from 'langsmith';
 import { assertEvalEnv, requireEnv } from './env.ts';
 
-const DIR_SEGMENT =
-    '(?:\\([A-Za-z0-9_.-]+\\)|\\[{1,2}(?:\\.\\.\\.)?[A-Za-z0-9_.-]+\\]{1,2}|[A-Za-z0-9_-][A-Za-z0-9_.-]*)';
+const SEGMENT_CORE =
+    '(?:\\[{1,2}(?:\\.\\.\\.)?[A-Za-z0-9_.-]+\\]{1,2}|\\.?[A-Za-z0-9_-])(?:\\[{1,2}(?:\\.\\.\\.)?[A-Za-z0-9_.-]+\\]{1,2}|[A-Za-z0-9_.-])*';
+const DIR_SEGMENT = `(?:\\([A-Za-z0-9_.-]+\\)|${SEGMENT_CORE})`;
 const FILE_EXT =
     '(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|py|go|rs|java|kt|rb|php|cs|cpp|c|h|hpp|swift|sql|json|yaml|yml|toml|md|css|scss|html)';
-const FILE_SEGMENT = `[A-Za-z0-9_-][A-Za-z0-9_.-]*\\.${FILE_EXT}`;
+const FILE_SEGMENT = `${SEGMENT_CORE}\\.${FILE_EXT}`;
 
-// Matches root files (e.g. missing.ts) and nested/Next.js paths
-// (e.g. app/(workspace)/analyses/[id]/actions.ts), allowing trailing
-// sentence punctuation while avoiding partial trailing path matches.
+// Matches root files (e.g. missing.ts, .eslintrc.js) and nested/Next.js paths
+// (e.g. app/(workspace)/analyses/[id]/actions.ts, pages/[slug].tsx), allowing
+// trailing sentence punctuation while avoiding partial trailing path matches.
 const FILE_PATH_PATTERN = new RegExp(
     `(?<![A-Za-z0-9_./\\[\\]-])((?:${DIR_SEGMENT}\\/)*${FILE_SEGMENT})(?![A-Za-z0-9_/-]|\\.[A-Za-z0-9_-])`,
     'g',
@@ -245,19 +246,23 @@ function runSpliceCheck(): void {
     }
 
     const sentenceEndExplanation =
-        'This Next.js page uses lib/missing.ts. Also see (lib/missing-paren.ts) and root-missing.ts.';
+        'This Next.js page uses lib/missing.ts, pages/[slug].tsx, and .eslintrc.js. Also see (lib/missing-paren.ts) and root-missing.ts.';
     const sentenceEndRes = checkExplanationPaths(
         sentenceEndExplanation,
         allowedPathsFromInput(sampleInputs),
     );
-    console.log('Sentence-ending & parenthesized check:', sentenceEndRes);
+    console.log('Sentence-ending, bracketed & dotfile check:', sentenceEndRes);
     if (
         sentenceEndRes.score !== 0 ||
         !sentenceEndRes.invented.includes('lib/missing.ts') ||
+        !sentenceEndRes.invented.includes('pages/[slug].tsx') ||
+        !sentenceEndRes.invented.includes('.eslintrc.js') ||
         !sentenceEndRes.invented.includes('lib/missing-paren.ts') ||
         !sentenceEndRes.invented.includes('root-missing.ts')
     ) {
-        throw new Error('Expected sentence-ending and parenthesized invented paths to be caught');
+        throw new Error(
+            'Expected sentence-ending, bracketed, and dotfile invented paths to be caught',
+        );
     }
 
     const validExplanation =
@@ -278,7 +283,9 @@ function runSpliceCheck(): void {
         );
     }
 
-    console.log('PASS: Framework names, sentence-ending paths, and Next.js paths verified.');
+    console.log(
+        'PASS: Bracketed filenames, dotfiles, framework names, and Next.js paths verified.',
+    );
 }
 
 const isMainModule =
