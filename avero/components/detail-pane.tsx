@@ -31,9 +31,11 @@ import { adjacency, DEFAULT_DEPTH, reach, type Adjacency, type Direction } from 
 import { groupFan, groupId } from '@/lib/graph/view';
 import type { Edge, ParsedFile, Project } from '@/lib/parser/types';
 import type { ModelRole } from '@/lib/roles';
+import { AskPane, type AskSelection } from './ask-pane';
 import { CategorySwatch } from './map/swatch';
 
 export type Tab = 'structure' | 'explanation';
+type PaneMode = 'inspect' | 'ask';
 
 /** What the pane says about the repository that isn't in the file and edge lists. */
 export type RepositoryFacts = {
@@ -83,6 +85,7 @@ export function DetailPane(props: Props) {
     };
     const paths: PathActions = { isHovered, onReveal: props.onReveal, onHover: props.onHover };
 
+    const [paneMode, setPaneMode] = useState<PaneMode>('inspect');
     const [head, setHead] = useState<HeadResult | null>(null);
     const [explanationCache, setExplanationCache] = useState<Record<string, ExplainResult>>({});
     const [pendingExplanations, setPendingExplanations] = useState<Record<string, boolean>>({});
@@ -91,6 +94,7 @@ export function DetailPane(props: Props) {
 
     if (trackedAnalysisId !== analysisId) {
         setTrackedAnalysisId(analysisId);
+        setPaneMode('inspect');
         setExplanationCache({});
         setPendingExplanations({});
         setHeadState({});
@@ -108,22 +112,78 @@ export function DetailPane(props: Props) {
         };
     }, [analysisId]);
 
-    if (!selection) return <RepositorySummary {...props} paths={paths} />;
+    const askSelection = useMemo<AskSelection>(() => {
+        if (!selection) return null;
+        if (selection.kind === 'file') {
+            return byPath.has(selection.path) ? { kind: 'file', path: selection.path } : null;
+        }
+        const group = folding.groups.find((g) => groupId(g.dir) === selection.id);
+        return group ? { kind: 'group', dir: group.dir } : null;
+    }, [selection, byPath, folding]);
 
-    if (selection.kind === 'file') {
-        const file = byPath.get(selection.path);
-        if (!file) return null;
-        const modelRole = modelRoles[file.path] ?? null;
+    const inspectContent = (() => {
+        if (!selection) return <RepositorySummary {...props} paths={paths} />;
+
+        if (selection.kind === 'file') {
+            const file = byPath.get(selection.path);
+            if (!file) return null;
+            const modelRole = modelRoles[file.path] ?? null;
+            return (
+                <Selected
+                    title={<PathTitle path={file.path} paths={paths} />}
+                    caption="file"
+                    tab={props.tab}
+                    onTab={props.onTab}
+                    explanation={
+                        analysisId ? (
+                            <ExplanationPanel
+                                target={{ kind: 'file', path: file.path }}
+                                analysisId={analysisId}
+                                byPath={byPath}
+                                paths={paths}
+                                head={head}
+                                cache={explanationCache}
+                                setCache={setExplanationCache}
+                                pending={pendingExplanations}
+                                setPending={setPendingExplanations}
+                                headState={headState}
+                                setHeadState={setHeadState}
+                                onLabelled={(role) => onLabelled?.(file.path, role)}
+                            />
+                        ) : (
+                            <ExplanationEmptyState kind="file" />
+                        )
+                    }
+                >
+                    <FileStructure
+                        file={file}
+                        modelRole={modelRole}
+                        edges={props.edges}
+                        graph={graph}
+                        walk={props.walk}
+                        onWalk={props.onWalk}
+                        paths={paths}
+                    />
+                </Selected>
+            );
+        }
+
+        const group = folding.groups.find((g) => groupId(g.dir) === selection.id);
+        if (!group) return null;
         return (
             <Selected
-                title={<PathTitle path={file.path} paths={paths} />}
-                caption="file"
+                title={
+                    <span className="font-mono text-[12px] break-all">
+                        {group.dir === '.' ? '(root)' : `${group.dir}/`}
+                    </span>
+                }
+                caption="folder"
                 tab={props.tab}
                 onTab={props.onTab}
                 explanation={
                     analysisId ? (
                         <ExplanationPanel
-                            target={{ kind: 'file', path: file.path }}
+                            target={{ kind: 'folder', dir: group.dir }}
                             analysisId={analysisId}
                             byPath={byPath}
                             paths={paths}
@@ -134,64 +194,69 @@ export function DetailPane(props: Props) {
                             setPending={setPendingExplanations}
                             headState={headState}
                             setHeadState={setHeadState}
-                            onLabelled={(role) => onLabelled?.(file.path, role)}
                         />
                     ) : (
-                        <ExplanationEmptyState kind="file" />
+                        <ExplanationEmptyState kind="folder" />
                     )
                 }
             >
-                <FileStructure
-                    file={file}
-                    modelRole={modelRole}
-                    edges={props.edges}
-                    graph={graph}
-                    walk={props.walk}
-                    onWalk={props.onWalk}
-                    paths={paths}
+                <GroupStructure
+                    files={group.files}
+                    modelRoles={modelRoles}
+                    fan={fanByDir.get(group.dir) ?? { fanIn: 0, fanOut: 0 }}
                 />
             </Selected>
         );
+    })();
+
+    if (!analysisId) {
+        return inspectContent;
     }
 
-    const group = folding.groups.find((g) => groupId(g.dir) === selection.id);
-    if (!group) return null;
     return (
-        <Selected
-            title={
-                <span className="font-mono text-[12px] break-all">
-                    {group.dir === '.' ? '(root)' : `${group.dir}/`}
-                </span>
-            }
-            caption="folder"
-            tab={props.tab}
-            onTab={props.onTab}
-            explanation={
-                analysisId ? (
-                    <ExplanationPanel
-                        target={{ kind: 'folder', dir: group.dir }}
-                        analysisId={analysisId}
-                        byPath={byPath}
-                        paths={paths}
-                        head={head}
-                        cache={explanationCache}
-                        setCache={setExplanationCache}
-                        pending={pendingExplanations}
-                        setPending={setPendingExplanations}
-                        headState={headState}
-                        setHeadState={setHeadState}
-                    />
-                ) : (
-                    <ExplanationEmptyState kind="folder" />
-                )
-            }
-        >
-            <GroupStructure
-                files={group.files}
-                modelRoles={modelRoles}
-                fan={fanByDir.get(group.dir) ?? { fanIn: 0, fanOut: 0 }}
-            />
-        </Selected>
+        <div className="flex h-full min-h-0 flex-col">
+            <div className="border-line flex h-8 shrink-0 items-center gap-4 border-b px-3 text-xs">
+                <button
+                    type="button"
+                    aria-pressed={paneMode === 'inspect'}
+                    onClick={() => setPaneMode('inspect')}
+                    className={`flex h-full items-center ${
+                        paneMode === 'inspect'
+                            ? 'shadow-[inset_0_-2px_0_var(--accent)]'
+                            : 'text-fg-muted hover:text-fg'
+                    }`}
+                >
+                    Inspect
+                </button>
+                <button
+                    type="button"
+                    aria-pressed={paneMode === 'ask'}
+                    onClick={() => setPaneMode('ask')}
+                    className={`flex h-full items-center ${
+                        paneMode === 'ask'
+                            ? 'shadow-[inset_0_-2px_0_var(--accent)]'
+                            : 'text-fg-muted hover:text-fg'
+                    }`}
+                >
+                    Ask
+                </button>
+            </div>
+
+            <div className={paneMode === 'inspect' ? 'min-h-0 flex-1 overflow-y-auto' : 'hidden'}>
+                {inspectContent}
+            </div>
+
+            <div className={paneMode === 'ask' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
+                <AskPane
+                    analysisId={analysisId}
+                    repositoryName={props.repository.name}
+                    selection={askSelection}
+                    byPath={byPath}
+                    onReveal={props.onReveal}
+                    onHover={props.onHover}
+                />
+            </div>
+        </div>
     );
 }
 
