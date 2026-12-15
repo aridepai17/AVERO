@@ -167,9 +167,9 @@ export function LandingPage({ theme }: { theme: Theme }) {
                         </h2>
                         <p className="text-fg-muted mt-5 max-w-[64ch] text-sm leading-relaxed">
                             Framework conventions classify entry points, routes, and controllers
-                            during the build, while unclassified modules are labeled on demand and
-                            cached when you ask for a file explanation. The resulting graph is
-                            stored in Postgres and streamed live as each stage finishes.
+                            during the build. Unclassified modules are labeled on demand when you
+                            request a file explanation, and those labels are cached. The resulting
+                            graph is stored in Postgres and streamed live as each stage finishes.
                         </p>
 
                         <dl className="border-line mt-12 grid grid-cols-1 border-t border-l sm:grid-cols-2 lg:grid-cols-3">
