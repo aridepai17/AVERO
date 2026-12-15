@@ -14,7 +14,19 @@ import { createServerSupabase } from '@/lib/supabase/server';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const AGENT_URL = (process.env.AGENT_URL ?? 'http://localhost:2024').replace(/\/$/, '');
+const LANGSMITH_API_KEY = process.env.LANGSMITH_API_KEY?.trim() || '';
 const MAX_MESSAGE_CHARS = 1_500;
+
+function agentHeaders(includeJsonContentType = false): Record<string, string> {
+    const headers: Record<string, string> = {};
+    if (includeJsonContentType) {
+        headers['content-type'] = 'application/json';
+    }
+    if (LANGSMITH_API_KEY) {
+        headers['x-api-key'] = LANGSMITH_API_KEY;
+    }
+    return headers;
+}
 
 type AskBody = {
     message: string;
@@ -169,7 +181,7 @@ export async function POST(
     try {
         agentStream = await fetch(`${AGENT_URL}/threads/${threadId}/runs/stream`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json' },
+            headers: agentHeaders(true),
             body: JSON.stringify({
                 assistant_id: 'avero',
                 input: {
@@ -343,7 +355,7 @@ async function createAgentThread(
     try {
         threadRes = await fetch(`${AGENT_URL}/threads`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json' },
+            headers: agentHeaders(true),
             body: JSON.stringify({
                 metadata: {
                     user_id: owner.userId,
@@ -392,7 +404,7 @@ async function seedCachedThread(
     try {
         const stateRes = await fetch(`${AGENT_URL}/threads/${created.threadId}/state`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json' },
+            headers: agentHeaders(true),
             body: JSON.stringify({
                 values: {
                     messages: [
@@ -404,9 +416,10 @@ async function seedCachedThread(
             signal,
         });
         if (!stateRes.ok) {
-            void fetch(`${AGENT_URL}/threads/${created.threadId}`, { method: 'DELETE' }).catch(
-                () => {},
-            );
+            void fetch(`${AGENT_URL}/threads/${created.threadId}`, {
+                method: 'DELETE',
+                headers: agentHeaders(),
+            }).catch(() => {});
             return {
                 ok: false,
                 reason: 'state_failed',
@@ -416,9 +429,10 @@ async function seedCachedThread(
         }
         return { ok: true, threadId: created.threadId };
     } catch {
-        void fetch(`${AGENT_URL}/threads/${created.threadId}`, { method: 'DELETE' }).catch(
-            () => {},
-        );
+        void fetch(`${AGENT_URL}/threads/${created.threadId}`, {
+            method: 'DELETE',
+            headers: agentHeaders(),
+        }).catch(() => {});
         return {
             ok: false,
             reason: 'state_failed',
@@ -437,6 +451,7 @@ async function verifyThreadOwnership(
     try {
         res = await fetch(`${AGENT_URL}/threads/${threadId}`, {
             method: 'GET',
+            headers: agentHeaders(),
             signal,
         });
     } catch {

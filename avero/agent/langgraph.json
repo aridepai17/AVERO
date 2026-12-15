@@ -1,7 +1,7 @@
 {
     "node_version": "22",
+    "dependencies": ["."],
     "graphs": {
         "avero": "./src/agent.ts:graph"
-    },
-    "env": "../.env.local"
+    }
 }
