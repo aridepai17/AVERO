@@ -80,6 +80,7 @@ export const FRAMEWORK_ROLES = {
         ...GENERIC,
     ],
     Express: ['router', 'controller', 'service', 'model', 'middleware', ...GENERIC],
+    Docusaurus: ['page-route', ...REACT, 'theme-override', ...GENERIC],
     React: [...REACT, ...GENERIC],
     none: GENERIC,
 } as const satisfies Record<string, readonly Role[]>;
@@ -95,10 +96,10 @@ export function railLabel(key: RailKey): string {
 }
 
 /**
- * The rail for a repository: every role any of its projects' frameworks can
- * produce, in taxonomy order, then the unclassified files. A role the
- * framework has but the repository doesn't use still gets its row, at zero,
- * so the categories hold their places.
+- The rail for a repository: every role any of its projects' frameworks can
+- produce, in taxonomy order, then the unclassified files. A role the
+- framework has but the repository doesn't use still gets its row, at zero,
+- so the categories hold their places.
  */
 export function railCategories(
     frameworks: readonly string[],
@@ -128,9 +129,9 @@ function isFramework(name: string): name is Framework {
 }
 
 /**
- * The only roles the model may assign to files no convention identified.
- * Structural roles (page-route, api-endpoint, controller, etc.) stay owned
- * by convention so the model can never alter the route table or entry points.
+- The only roles the model may assign to files no convention identified.
+- Structural roles (page-route, api-endpoint, controller, etc.) stay owned
+- by convention so the model can never alter the route table or entry points.
  */
 export const MODEL_ROLES = [
     'service',

@@ -1,6 +1,6 @@
 import { clerkMiddleware } from '@clerk/nextjs/server';
 
-const PUBLIC_PREFIXES = ['/sign-in', '/sign-up'];
+const PUBLIC_PREFIXES = ['/sign-in', '/sign-up', '/api/tools'];
 
 function isPublicRoute(pathname: string): boolean {
     if (pathname === '/') return true;

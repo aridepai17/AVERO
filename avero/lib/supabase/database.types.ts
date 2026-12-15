@@ -4,7 +4,7 @@ export type Database = {
     // Allows to automatically instantiate createClient with right options
     // instead of createClient<Database, { PostgrestVersion: 'XX' }>(URL, KEY)
     __InternalSupabase: {
-        PostgrestVersion: '14.18';
+        PostgrestVersion: '17.1';
     };
     public: {
         Tables: {
@@ -174,6 +174,45 @@ export type Database = {
                     updated_at?: string;
                 };
                 Relationships: [];
+            };
+            ask_rate_limits: {
+                Row: {
+                    day_count: number;
+                    day_window: string;
+                    minute_count: number;
+                    minute_window: string;
+                    organization_id: string;
+                    updated_at: string;
+                    user_id: string;
+                };
+                ComputedFields: never;
+                Insert: {
+                    day_count?: number;
+                    day_window: string;
+                    minute_count?: number;
+                    minute_window: string;
+                    organization_id: string;
+                    updated_at?: string;
+                    user_id: string;
+                };
+                Update: {
+                    day_count?: number;
+                    day_window?: string;
+                    minute_count?: number;
+                    minute_window?: string;
+                    organization_id?: string;
+                    updated_at?: string;
+                    user_id?: string;
+                };
+                Relationships: [
+                    {
+                        foreignKeyName: 'ask_rate_limits_organization_id_fkey';
+                        columns: ['organization_id'];
+                        isOneToOne: false;
+                        referencedRelation: 'organizations';
+                        referencedColumns: ['id'];
+                    },
+                ];
             };
             edges: {
                 Row: {
@@ -671,6 +710,19 @@ export type Database = {
             clear_analysis_files_for_run: {
                 Args: { p_analysis_id: string; p_claimed_started_at: string };
                 Returns: undefined;
+            };
+            consume_ask_quota: {
+                Args: {
+                    p_day_limit?: number;
+                    p_minute_limit?: number;
+                    p_org_id: string;
+                    p_user_id: string;
+                };
+                Returns: {
+                    allowed: boolean;
+                    reason: string;
+                    retry_after_seconds: number;
+                }[];
             };
             insert_analysis_files_for_run: {
                 Args: {
