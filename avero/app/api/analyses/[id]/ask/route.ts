@@ -22,6 +22,12 @@ type AskBody = {
     selection?: AskSelectionInput;
 };
 
+type ThreadOwner = {
+    userId: string;
+    organizationId: string;
+    analysisId: string;
+};
+
 export async function POST(
     request: Request,
     { params }: { params: Promise<{ id: string }> },
@@ -41,11 +47,15 @@ export async function POST(
         return NextResponse.json({ error: 'Message is required' }, { status: 400 });
     }
 
+    if (parsed.threadId && !UUID.test(parsed.threadId)) {
+        return NextResponse.json({ error: 'Invalid thread id' }, { status: 400 });
+    }
+
     // Ownership check goes through the caller's Clerk session and Postgres RLS.
     const supabase = await createServerSupabase();
     const { data: analysis, error } = await supabase
         .from('analyses')
-        .select('id, organization_id, status')
+        .select('id, organization_id, status, commit_sha, schema_version')
         .eq('id', id)
         .maybeSingle();
 
@@ -62,21 +72,53 @@ export async function POST(
         return NextResponse.json({ error: 'Analysis is not complete yet' }, { status: 409 });
     }
 
-    const existingThreadId = parsed.threadId && UUID.test(parsed.threadId) ? parsed.threadId : null;
+    const existingThreadId = parsed.threadId || null;
     const isCacheEligible = !existingThreadId;
     const cacheKey = isCacheEligible
-        ? askCacheKey(analysis.id, parsed.selection ?? null, parsed.message)
+        ? askCacheKey(
+              {
+                  analysisId: analysis.id,
+                  commitSha: analysis.commit_sha,
+                  schemaVersion: analysis.schema_version,
+              },
+              parsed.selection ?? null,
+              parsed.message,
+          )
         : null;
+    const threadOwner: ThreadOwner = {
+        userId,
+        organizationId: analysis.organization_id,
+        analysisId: analysis.id,
+    };
+    const userPrompt = formatPromptWithSelection(parsed.message, parsed.selection ?? null);
 
     // 1. Check immutable repository Q&A cache first (0 LLM tokens, 0 quota cost).
     if (cacheKey) {
         const cached = await readAskCache(supabase, cacheKey);
         if (cached) {
-            return streamCachedAnswer(cached.answer, cached.steps);
+            const seededThreadId = await seedCachedThread(
+                threadOwner,
+                userPrompt,
+                cached.answer,
+                request.signal,
+            );
+            return streamCachedAnswer(cached.answer, cached.steps, seededThreadId);
         }
     }
 
-    // 2. Enforce 1 active Ask stream per user + sliding-window quota before calling Groq.
+    // 2. Verify thread ownership before acquiring stream locks or consuming quota.
+    if (existingThreadId) {
+        const ownership = await verifyThreadOwnership(
+            existingThreadId,
+            threadOwner,
+            request.signal,
+        );
+        if (!ownership.ok) {
+            return NextResponse.json({ error: ownership.error }, { status: ownership.status });
+        }
+    }
+
+    // 3. Enforce 1 active Ask stream per user + sliding-window quota before calling Groq.
     const releaseLock = acquireAskStreamLock(userId);
     if (!releaseLock) {
         return NextResponse.json(
@@ -104,39 +146,13 @@ export async function POST(
 
     let threadId = existingThreadId;
     if (!threadId) {
-        try {
-            const threadRes = await fetch(`${AGENT_URL}/threads`, {
-                method: 'POST',
-                headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({}),
-                signal: request.signal,
-            });
-            if (!threadRes.ok) {
-                releaseLock();
-                return NextResponse.json(
-                    { error: 'The repository agent is unavailable right now.' },
-                    { status: 503 },
-                );
-            }
-            const threadData = (await threadRes.json()) as { thread_id?: unknown };
-            if (typeof threadData.thread_id !== 'string' || !threadData.thread_id) {
-                releaseLock();
-                return NextResponse.json(
-                    { error: 'The repository agent returned an invalid session.' },
-                    { status: 502 },
-                );
-            }
-            threadId = threadData.thread_id;
-        } catch {
+        const created = await createAgentThread(threadOwner, request.signal);
+        if (!created.ok) {
             releaseLock();
-            return NextResponse.json(
-                { error: 'The repository agent is offline.' },
-                { status: 503 },
-            );
+            return NextResponse.json({ error: created.error }, { status: created.status });
         }
+        threadId = created.threadId;
     }
-
-    const userPrompt = formatPromptWithSelection(parsed.message, parsed.selection ?? null);
 
     let agentStream: Response;
     try {
@@ -174,13 +190,21 @@ export async function POST(
     const activeThreadId = threadId;
     const orgId = analysis.organization_id;
     const encoder = new TextEncoder();
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let cancelled = false;
+    let closed = false;
 
     const stream = new ReadableStream<Uint8Array>({
         async start(controller) {
             const send = (event: string, data: unknown) => {
-                controller.enqueue(
-                    encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
-                );
+                if (closed || cancelled || request.signal.aborted) return;
+                try {
+                    controller.enqueue(
+                        encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
+                    );
+                } catch {
+                    closed = true;
+                }
             };
 
             send('thread', { threadId: activeThreadId });
@@ -192,14 +216,14 @@ export async function POST(
             let fullAnswer = '';
             let hadError = false;
 
-            const reader = upstream.getReader();
+            reader = upstream.getReader();
             const decoder = new TextDecoder();
             let buffer = '';
 
             try {
-                while (true) {
+                while (!cancelled) {
                     const { value, done } = await reader.read();
-                    if (done) break;
+                    if (done || cancelled) break;
                     buffer += decoder.decode(value, { stream: true });
 
                     let boundary = buffer.indexOf('\n\n');
@@ -239,7 +263,13 @@ export async function POST(
                     }
                 }
 
-                if (!hadError && !request.signal.aborted && cacheKey && fullAnswer.trim()) {
+                if (
+                    !hadError &&
+                    !cancelled &&
+                    !request.signal.aborted &&
+                    cacheKey &&
+                    fullAnswer.trim()
+                ) {
                     await writeAskCache({
                         organizationId: orgId,
                         key: cacheKey,
@@ -252,19 +282,36 @@ export async function POST(
 
                 send('done', {});
             } catch (err) {
-                if (!request.signal.aborted) {
+                if (!cancelled && !request.signal.aborted) {
                     const raw = err instanceof Error ? err.message : 'Stream interrupted';
                     send('error', { message: friendlyUpstreamError(raw) });
                 }
             } finally {
                 releaseLock();
-                reader.releaseLock();
-                controller.close();
+                try {
+                    reader?.releaseLock();
+                } catch {
+                    // Reader may already be released or closed.
+                }
+                if (!closed) {
+                    closed = true;
+                    try {
+                        controller.close();
+                    } catch {
+                        // Downstream stream was already closed or cancelled.
+                    }
+                }
             }
         },
         cancel() {
+            cancelled = true;
+            closed = true;
             releaseLock();
-            void upstream.cancel();
+            if (reader) {
+                void reader.cancel().catch(() => {});
+            } else {
+                void upstream.cancel().catch(() => {});
+            }
         },
     });
 
@@ -277,9 +324,122 @@ export async function POST(
     });
 }
 
+async function createAgentThread(
+    owner: ThreadOwner,
+    signal: AbortSignal,
+): Promise<{ ok: true; threadId: string } | { ok: false; status: number; error: string }> {
+    let threadRes: Response;
+    try {
+        threadRes = await fetch(`${AGENT_URL}/threads`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+                metadata: {
+                    user_id: owner.userId,
+                    organization_id: owner.organizationId,
+                    analysis_id: owner.analysisId,
+                },
+            }),
+            signal,
+        });
+    } catch {
+        return { ok: false, status: 503, error: 'The repository agent is offline.' };
+    }
+
+    if (!threadRes.ok) {
+        return { ok: false, status: 503, error: 'The repository agent is unavailable right now.' };
+    }
+
+    const threadData = (await threadRes.json().catch(() => null)) as { thread_id?: unknown } | null;
+    if (typeof threadData?.thread_id !== 'string' || !threadData.thread_id) {
+        return {
+            ok: false,
+            status: 502,
+            error: 'The repository agent returned an invalid session.',
+        };
+    }
+
+    return { ok: true, threadId: threadData.thread_id };
+}
+
+async function seedCachedThread(
+    owner: ThreadOwner,
+    userPrompt: string,
+    answer: string,
+    signal: AbortSignal,
+): Promise<string | null> {
+    const created = await createAgentThread(owner, signal);
+    if (!created.ok) return null;
+
+    try {
+        const stateRes = await fetch(`${AGENT_URL}/threads/${created.threadId}/state`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+                values: {
+                    messages: [
+                        { role: 'user', content: userPrompt },
+                        { role: 'assistant', content: answer },
+                    ],
+                },
+            }),
+            signal,
+        });
+        if (!stateRes.ok) {
+            void fetch(`${AGENT_URL}/threads/${created.threadId}`, { method: 'DELETE' }).catch(
+                () => {},
+            );
+            return null;
+        }
+        return created.threadId;
+    } catch {
+        void fetch(`${AGENT_URL}/threads/${created.threadId}`, { method: 'DELETE' }).catch(
+            () => {},
+        );
+        return null;
+    }
+}
+
+async function verifyThreadOwnership(
+    threadId: string,
+    expected: ThreadOwner,
+    signal: AbortSignal,
+): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+    let res: Response;
+    try {
+        res = await fetch(`${AGENT_URL}/threads/${threadId}`, {
+            method: 'GET',
+            signal,
+        });
+    } catch {
+        return { ok: false, status: 503, error: 'The repository agent is offline.' };
+    }
+
+    if (res.status === 404) {
+        return { ok: false, status: 404, error: 'Conversation thread not found' };
+    }
+    if (!res.ok) {
+        return { ok: false, status: 503, error: 'The repository agent is unavailable right now.' };
+    }
+
+    const data: unknown = await res.json().catch(() => null);
+    const meta = isRecord(data) && isRecord(data.metadata) ? data.metadata : null;
+    if (
+        !meta ||
+        meta.user_id !== expected.userId ||
+        meta.organization_id !== expected.organizationId ||
+        meta.analysis_id !== expected.analysisId
+    ) {
+        return { ok: false, status: 404, error: 'Conversation thread not found' };
+    }
+
+    return { ok: true };
+}
+
 function streamCachedAnswer(
     answer: string,
     steps: Array<{ name: string; label: string }>,
+    threadId: string | null,
 ): Response {
     const encoder = new TextEncoder();
     const stream = new ReadableStream<Uint8Array>({
@@ -290,6 +450,9 @@ function streamCachedAnswer(
                 );
             };
 
+            if (threadId) {
+                send('thread', { threadId });
+            }
             steps.forEach((step, idx) => {
                 const id = `cached-${idx}`;
                 send('tool_call', { id, name: step.name, label: step.label });
