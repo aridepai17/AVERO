@@ -5,11 +5,10 @@ import { useRouter } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
 import { resolveOrganization } from './actions';
 
-export function Activate() {
+export function Activate({ repo }: { repo?: string }) {
     const { setActive } = useClerk();
     const router = useRouter();
     const [error, setError] = useState<string | null>(null);
-    // Strict mode runs effects twice in dev; two calls could create two orgs.
     const started = useRef(false);
 
     useEffect(() => {
@@ -17,9 +16,9 @@ export function Activate() {
         started.current = true;
         resolveOrganization()
             .then((organization) => setActive({ organization }))
-            .then(() => router.replace('/'))
+            .then(() => router.replace(repo ? `/?repo=${encodeURIComponent(repo)}` : '/'))
             .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)));
-    }, [setActive, router]);
+    }, [setActive, router, repo]);
 
     return error ? (
         <p className="text-fg text-xs">Couldn&apos;t set up an organization: {error}</p>
