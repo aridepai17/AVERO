@@ -143,3 +143,7 @@ SELECT
 CREATE POLICY "tool tokens cannot read ai_cache" ON public.ai_cache AS RESTRICTIVE FOR
 SELECT
     TO authenticated USING (auth.jwt () ->> 'analysis_id' IS NULL);
+
+CREATE POLICY "tool tokens cannot read insights" ON public.insights AS RESTRICTIVE FOR
+SELECT
+    TO authenticated USING (auth.jwt () ->> 'analysis_id' IS NULL);
