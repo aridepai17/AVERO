@@ -28,6 +28,10 @@ type ThreadOwner = {
     analysisId: string;
 };
 
+type SeedThreadResult =
+    | { ok: true; threadId: string }
+    | { ok: false; reason: 'create_failed' | 'state_failed'; status: number; error: string };
+
 export async function POST(
     request: Request,
     { params }: { params: Promise<{ id: string }> },
@@ -96,13 +100,20 @@ export async function POST(
     if (cacheKey) {
         const cached = await readAskCache(supabase, cacheKey);
         if (cached) {
-            const seededThreadId = await seedCachedThread(
+            const seeded = await seedCachedThread(
                 threadOwner,
                 userPrompt,
                 cached.answer,
                 request.signal,
             );
-            return streamCachedAnswer(cached.answer, cached.steps, seededThreadId);
+            if (seeded.ok) {
+                return streamCachedAnswer(cached.answer, cached.steps, seeded.threadId);
+            }
+            if (seeded.reason === 'create_failed') {
+                return NextResponse.json({ error: seeded.error }, { status: seeded.status });
+            }
+            // State seeding failed on a live agent; fall through to run uncached
+            // so the user still receives a stateful thread for follow-up turns.
         }
     }
 
@@ -367,9 +378,16 @@ async function seedCachedThread(
     userPrompt: string,
     answer: string,
     signal: AbortSignal,
-): Promise<string | null> {
+): Promise<SeedThreadResult> {
     const created = await createAgentThread(owner, signal);
-    if (!created.ok) return null;
+    if (!created.ok) {
+        return {
+            ok: false,
+            reason: 'create_failed',
+            status: created.status,
+            error: created.error,
+        };
+    }
 
     try {
         const stateRes = await fetch(`${AGENT_URL}/threads/${created.threadId}/state`, {
@@ -378,8 +396,8 @@ async function seedCachedThread(
             body: JSON.stringify({
                 values: {
                     messages: [
-                        { role: 'user', content: userPrompt },
-                        { role: 'assistant', content: answer },
+                        { type: 'human', content: userPrompt },
+                        { type: 'ai', content: answer },
                     ],
                 },
             }),
@@ -389,14 +407,24 @@ async function seedCachedThread(
             void fetch(`${AGENT_URL}/threads/${created.threadId}`, { method: 'DELETE' }).catch(
                 () => {},
             );
-            return null;
+            return {
+                ok: false,
+                reason: 'state_failed',
+                status: 502,
+                error: 'The repository agent could not initialize the session.',
+            };
         }
-        return created.threadId;
+        return { ok: true, threadId: created.threadId };
     } catch {
         void fetch(`${AGENT_URL}/threads/${created.threadId}`, { method: 'DELETE' }).catch(
             () => {},
         );
-        return null;
+        return {
+            ok: false,
+            reason: 'state_failed',
+            status: 503,
+            error: 'The repository agent is offline.',
+        };
     }
 }
 
@@ -439,7 +467,7 @@ async function verifyThreadOwnership(
 function streamCachedAnswer(
     answer: string,
     steps: Array<{ name: string; label: string }>,
-    threadId: string | null,
+    threadId: string,
 ): Response {
     const encoder = new TextEncoder();
     const stream = new ReadableStream<Uint8Array>({
@@ -450,9 +478,7 @@ function streamCachedAnswer(
                 );
             };
 
-            if (threadId) {
-                send('thread', { threadId });
-            }
+            send('thread', { threadId });
             steps.forEach((step, idx) => {
                 const id = `cached-${idx}`;
                 send('tool_call', { id, name: step.name, label: step.label });
