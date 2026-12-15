@@ -1,14 +1,10 @@
 import { auth } from '@clerk/nextjs/server';
 import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
-import { after } from 'next/server';
 import { LandingPage } from '@/components/landing/landing-page';
 import { WorkspaceDashboard } from '@/components/workspace-dashboard';
 import { WorkspaceShell } from '@/components/workspace-shell';
-import { PipelineError } from '@/lib/pipeline/github';
-import { claimAnalysis, continueRun } from '@/lib/pipeline/run';
-import { submitRepository } from '@/lib/pipeline/submit';
-import { createAdminSupabase } from '@/lib/supabase/admin';
+import { parseRepositoryUrl, PipelineError } from '@/lib/pipeline/github';
 import { parseTheme, THEME_COOKIE } from '@/lib/theme';
 
 export default async function RootPage({
@@ -24,40 +20,25 @@ export default async function RootPage({
     }
 
     const resolvedParams = await searchParams;
-    const repo = typeof resolvedParams.repo === 'string' ? resolvedParams.repo.trim() : '';
+    const rawRepo = typeof resolvedParams.repo === 'string' ? resolvedParams.repo.trim() : '';
 
     if (!orgId) {
-        redirect(repo ? `/start?repo=${encodeURIComponent(repo)}` : '/start');
+        redirect(rawRepo ? `/start?repo=${encodeURIComponent(rawRepo)}` : '/start');
     }
 
-    if (repo) {
-        const admin = createAdminSupabase();
-        let analysisId: string | null = null;
+    let pendingRepo: string | undefined;
+    if (rawRepo) {
         try {
-            const submission = await submitRepository(admin, orgId, repo);
-            analysisId = submission.analysisId;
-            if (submission.created) {
-                const claimed = await claimAnalysis(admin, analysisId);
-                after(async () => {
-                    try {
-                        await continueRun(createAdminSupabase(), claimed);
-                    } catch (error) {
-                        console.error(`Analysis ${claimed.analysisId} failed:`, error);
-                    }
-                });
-            }
+            const { owner, name } = parseRepositoryUrl(rawRepo);
+            pendingRepo = `${owner}/${name}`;
         } catch (error) {
             if (!(error instanceof PipelineError)) throw error;
         }
-        if (analysisId) {
-            redirect(`/analyses/${analysisId}`);
-        }
-        redirect('/');
     }
 
     return (
         <WorkspaceShell theme={theme}>
-            <WorkspaceDashboard />
+            <WorkspaceDashboard pendingRepo={pendingRepo} />
         </WorkspaceShell>
     );
 }
