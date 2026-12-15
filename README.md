@@ -11,9 +11,9 @@
 [![Groq](https://img.shields.io/badge/Groq-AI-5B21B6?style=for-the-badge&logo=groq)](https://groq.com/)
 [![pnpm](https://img.shields.io/badge/pnpm-11-f69220?style=for-the-badge&logo=pnpm)](https://pnpm.io/)
 
-**A local app that reads a public GitHub repo and draws it as a dependency map.**
+**Turn any public GitHub repository into an accurate dependency map built from real parsed imports - see how files connect, what depends on what, and what breaks when something changes.**
 
-![Avero Hero](public/pictures/hero1.png)
+![Avero Hero](avero/public/pictures/hero1.png)
 
 [Features](#-features) • [Tech Stack](#-technology-stack) • [Getting Started](#-getting-started) • [Architecture](#-architecture) • [Contributing](#-contributing)
 
@@ -27,11 +27,11 @@
 
 Open a folder into its files. Select a file and see what it imports, what imports it, and what breaks two levels out if it changes. Ask the repository a question and watch it look the answer up from the real parsed graph.
 
-**The problem:** Codebases now routinely contain code nobody on the team has read. An agent wrote it, someone confirmed it worked, it shipped — but structure accumulates that nobody chose. Files importing through three layers of re-exports. A utility forty files depend on. A module nothing has referenced in months. Answering "what depends on this file" today means reading imports one file at a time, which stops working at around thirty files and stops being attempted past a hundred.
+**The problem:** Codebases now routinely contain code nobody on the team has read. An agent wrote it, someone confirmed it worked, it shipped - but structure accumulates that nobody chose. Files importing through three layers of re-exports. A utility forty files depend on. A module nothing has referenced in months. Answering "what depends on this file" today means reading imports one file at a time, which stops working at around thirty files and stops being attempted past a hundred.
 
-**The solution:** Avero parses the code and draws the shape. Every box and every line comes from really parsing the code — the AI explains and labels, it never decides what is connected.
+**The solution:** Avero parses the code and draws the shape. Every box and every line comes from really parsing the code - the AI explains and labels, it never decides what is connected.
 
-![Avero Info](public/pictures/info1.png)
+![Avero Info](avero/public/pictures/info1.png)
 
 ---
 
@@ -39,7 +39,7 @@ Open a folder into its files. Select a file and see what it imports, what import
 
 ### Dependency Mapping
 
-![Avero Dependency Map](public/pictures/hero2.png)
+![Avero Dependency Map](avero/public/pictures/hero2.png)
 
 - **Real parse, real edges**: Every connection resolved from syntax, not guessed by an AI model
 - **Folders as boxes**: Collapse and expand directories into readable nodes
@@ -58,21 +58,21 @@ Open a folder into its files. Select a file and see what it imports, what import
 
 ### AI Explanations
 
-![Avero AI Explanations](public/pictures/hero3.png)
+![Avero AI Explanations](avero/public/pictures/hero3.png)
 
 - **File explanations**: What a file does and what part it plays between its dependencies and dependents
 - **Folder explanations**: What kind of code lives in a folder and how it connects outward
 - **File labeling**: AI labels files no convention identified, choosing from a fixed taxonomy
 - **Ask panel**: Ask the repository a question; the agent looks facts up in the parsed graph rather than recalling them
-- **Traced and cached**: Every AI call is traced through LangSmith and cached — cache hits show as runs with no model call
+- **Traced and cached**: Every AI call is traced through LangSmith and cached - cache hits show as runs with no model call
 
 ### Organizations & Teams
 
-![Avero Organizations](public/pictures/hero4.png)
+![Avero Organizations](avero/public/pictures/hero4.png)
 
 - **Sign-in with GitHub, Google, or email** via Clerk
 - **Organizations**: Every analysis belongs to an organization; invite teammates into one
-- **Row-level security**: Supabase Postgres RLS enforces organization isolation — rows belong to an organization and nothing leaks across them
+- **Row-level security**: Supabase Postgres RLS enforces organization isolation - rows belong to an organization and nothing leaks across them
 - **Public repositories only**: No tokens stored, no private repo access
 
 ### Performance & Limits
@@ -295,7 +295,7 @@ avero/
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-![High-Level Architecture](public/pictures/high-level%20architecture%20diagram.png)
+![High-Level Architecture](avero/public/pictures/high-level%20architecture%20diagram.png)
 
 ### Data Flow - Repository Analysis
 
@@ -349,7 +349,7 @@ User Pastes GitHub URL
     Map ready for exploration
 ```
 
-![Repository Analysis Pipeline](public/pictures/repo%20analysis%20pipeline%20diagram.png)
+![Repository Analysis Pipeline](avero/public/pictures/repo%20analysis%20pipeline%20diagram.png)
 
 ### Ask Panel Data Flow
 
@@ -383,11 +383,11 @@ User Asks Question
     Answer + lookup steps shown
 ```
 
-![Ask Panel Data Flow](public/pictures/ask%20panel%20data%20flow%20diagram.png)
+![Ask Panel Data Flow](avero/public/pictures/ask%20panel%20data%20flow%20diagram.png)
 
 ### Auth & Organization Model
 
-![Auth & Organization Model](public/pictures/auth%20and%20organization%20model%20diagram.png)
+![Auth & Organization Model](avero/public/pictures/auth%20and%20organization%20model%20diagram.png)
 
 ## Core Principles
 
@@ -397,7 +397,7 @@ The AI may explain and label. It may never decide that two files are connected, 
 
 ### The parser is standalone
 
-It takes a directory path and returns files, edges, and a coverage report. It does not know the web framework exists, does not know the database exists, and must run from a plain script with nothing else running. Framework knowledge lives in adapters — `if (framework === ...)` inside parsing code means the layering has failed.
+It takes a directory path and returns files, edges, and a coverage report. It does not know the web framework exists, does not know the database exists, and must run from a plain script with nothing else running. Framework knowledge lives in adapters - `if (framework === ...)` inside parsing code means the layering has failed.
 
 ### Graph calculations are pure functions
 
@@ -432,7 +432,7 @@ No scores, grades, severity badges, or "issues found". Once there's a number, pe
 
 ```bash
 git clone https://github.com/aridepai17/AVERO.git
-cd AVERO/avero
+cd avero
 ```
 
 ### 2. Install dependencies
@@ -473,7 +473,7 @@ ASK_RATE_LIMIT_PER_MINUTE=6
 ASK_RATE_LIMIT_PER_DAY=30
 ```
 
-Environment variables are validated at startup via `next.config.ts` — a missing key crashes `next dev` / `next build` immediately rather than surfacing later as a vague error.
+Environment variables are validated at startup via `avero/next.config.ts` - a missing key crashes `next dev` / `next build` immediately rather than surfacing later as a vague error.
 
 ### 4. Set up the database
 
@@ -486,7 +486,7 @@ supabase db push
 # Or apply migrations manually through the Supabase SQL editor
 ```
 
-Migrations are in `supabase/migrations/`:
+Migrations are in `avero/supabase/migrations/`:
 
 - `20261115135231_revoke_rls_trigger_execute.sql`
 - `20261202120358_roles_and_routes.sql`
@@ -530,10 +530,10 @@ Open http://localhost:3000
 
 ### Exploring the Map
 
-- **Folders appear as boxes** — click to expand into individual files
+- **Folders appear as boxes** - click to expand into individual files
 - **Select a file** to open the detail pane: what it imports, what imports it, its role, fan-in and fan-out
 - **Use the category rail** to filter files by role (page routes, API endpoints, components, hooks, utilities, etc.)
-- **Follow dependency chains** to see blast radius — what breaks two levels out if a file changes
+- **Follow dependency chains** to see blast radius - what breaks two levels out if a file changes
 - **Coverage banner** shows how much of the repository was parsed and why anything was skipped
 
 ### Asking the Repository
@@ -590,16 +590,16 @@ The parser reports:
 
 Avero is spec-driven. Nothing gets built without a spec:
 
-- `docs/project-doc.md` — product decisions and reasoning
-- `docs/specs/phase-NN.md` — one per phase, behaviour and acceptance check
+- `avero/docs/project-doc.md` - product decisions and reasoning
+- `avero/docs/specs/phase-NN.md` - one per phase, behaviour and acceptance check
 
-Read `CLAUDE.md` for the project rules before contributing. Key constraints:
+Read `avero/CLAUDE.md` for the project rules before contributing. Key constraints:
 
-- **Never decide that two files are connected** — edges come from real import resolution only
-- **Never invent something to fill a gap** — absent beats approximate
+- **Never decide that two files are connected** - edges come from real import resolution only
+- **Never invent something to fill a gap** - absent beats approximate
 - **Don't install a package without asking**
 - **Don't build ahead of the current phase**
-- **Don't grade the code** — this explains a codebase, it doesn't review one
+- **Don't grade the code** - this explains a codebase, it doesn't review one
 - **Don't leave the build broken**
 
 ### Development Workflow
