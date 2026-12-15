@@ -5,12 +5,14 @@ import { submitAnalysis, type FormState } from '@/app/(workspace)/actions';
 
 const INITIAL: FormState = { error: null };
 
-export function SubmitForm() {
+export function SubmitForm({ defaultValue }: { defaultValue?: string }) {
     const [state, action, pending] = useActionState(submitAnalysis, INITIAL);
     return (
         <form action={action} className="flex min-w-0 items-center gap-2">
             <input
+                key={defaultValue ?? ''}
                 name="url"
+                defaultValue={defaultValue}
                 required
                 autoComplete="off"
                 spellCheck={false}
