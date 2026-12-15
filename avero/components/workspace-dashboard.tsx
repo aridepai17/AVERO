@@ -1,5 +1,6 @@
 import { auth } from '@clerk/nextjs/server';
 import { connection } from 'next/server';
+import { ConfirmRepoBanner } from '@/components/confirm-repo-banner';
 import { AnalysisRow, type RowData } from '@/components/progress/analysis-row';
 import { StateMark } from '@/components/state-mark';
 import { SubmitForm } from '@/components/submit-form';
@@ -11,7 +12,7 @@ const LIST_LIMIT = 100;
 type Tally = Status | 'stale';
 const TALLY_ORDER: Tally[] = ['running', 'queued', 'stale', 'complete', 'failed'];
 
-export async function WorkspaceDashboard() {
+export async function WorkspaceDashboard({ pendingRepo }: { pendingRepo?: string }) {
     const { sessionClaims } = await auth();
 
     const orgName = sessionClaims?.org_name;
@@ -38,7 +39,7 @@ export async function WorkspaceDashboard() {
                         ? `Latest ${LIST_LIMIT} analyses`
                         : `${rows.length} ${rows.length === 1 ? 'analysis' : 'analyses'}`}
                 </span>
-                <SubmitForm />
+                <SubmitForm defaultValue={pendingRepo} />
                 {rows.length > 0 && (
                     <ul className="text-fg-muted ml-auto flex items-center gap-3 text-xs tabular-nums">
                         {TALLY_ORDER.filter((s) => counts.has(s)).map((s) => (
@@ -53,6 +54,8 @@ export async function WorkspaceDashboard() {
                     </ul>
                 )}
             </div>
+
+            {pendingRepo && <ConfirmRepoBanner repo={pendingRepo} orgName={orgName} />}
 
             {rows.length === 0 ? (
                 <div className="text-fg-muted px-3 py-10 text-xs">
