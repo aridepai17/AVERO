@@ -8,6 +8,8 @@ import { SCHEMA_VERSION, type ParseResult, type Route } from './parser/types';
 import type { ModelRole } from './roles';
 
 const MAX_LIST_RESULTS = 40;
+const MIN_WALK_DEPTH = 1;
+const MAX_WALK_DEPTH = 6;
 
 export const TOOL_NAMES = [
     'summary',
@@ -169,6 +171,15 @@ function runSearchFiles({ result, modelRoles }: LoadedScope, input: Record<strin
     const query = typeof input.query === 'string' ? input.query.trim().toLowerCase() : '';
     if (!query) throw new Error('query is required');
 
+    if (
+        input.includeSkipped !== undefined &&
+        input.includeSkipped !== null &&
+        typeof input.includeSkipped !== 'boolean'
+    ) {
+        throw new Error('includeSkipped must be a boolean');
+    }
+    const includeSkipped = input.includeSkipped === true;
+
     const matches = result.files
         .filter((f) => f.path.toLowerCase().includes(query))
         .map((f) => ({
@@ -183,12 +194,28 @@ function runSearchFiles({ result, modelRoles }: LoadedScope, input: Record<strin
             exports: f.exports.slice(0, 20),
         }));
 
+    const skippedMatches = includeSkipped
+        ? (result.coverage.files.skippedFiles ?? [])
+              .filter((f) => f.path.toLowerCase().includes(query))
+              .map((f) => ({
+                  path: f.path,
+                  reason: f.reason,
+              }))
+        : [];
+
     return {
         query,
         totalMatches: matches.length,
         skippedFilesInRepo: result.coverage.files.skipped,
         truncated: matches.length > MAX_LIST_RESULTS,
         matches: matches.slice(0, MAX_LIST_RESULTS),
+        ...(includeSkipped
+            ? {
+                  totalSkippedMatches: skippedMatches.length,
+                  skippedTruncated: skippedMatches.length > MAX_LIST_RESULTS,
+                  skippedMatches: skippedMatches.slice(0, MAX_LIST_RESULTS),
+              }
+            : {}),
     };
 }
 
@@ -276,6 +303,20 @@ function runWalk({ result }: LoadedScope, input: Record<string, unknown>) {
                   throw new Error('direction must be "dependents" or "dependencies"');
               })();
 
+    const depth =
+        input.depth === undefined || input.depth === null
+            ? DEFAULT_DEPTH
+            : typeof input.depth === 'number' &&
+                Number.isInteger(input.depth) &&
+                input.depth >= MIN_WALK_DEPTH &&
+                input.depth <= MAX_WALK_DEPTH
+              ? input.depth
+              : (() => {
+                    throw new Error(
+                        `depth must be an integer between ${MIN_WALK_DEPTH} and ${MAX_WALK_DEPTH}`,
+                    );
+                })();
+
     const exists = result.files.some((f) => f.path === path);
     if (!exists) {
         return {
@@ -284,12 +325,12 @@ function runWalk({ result }: LoadedScope, input: Record<string, unknown>) {
         };
     }
 
-    const walkResult = reach(adjacency(result.edges), path, direction);
+    const walkResult = reach(adjacency(result.edges), path, direction, depth);
     return {
         found: true,
         start: path,
         direction,
-        depth: DEFAULT_DEPTH,
+        depth,
         steps: walkResult.steps.map((files, index) => ({
             step: index + 1,
             count: files.length,
