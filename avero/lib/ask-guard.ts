@@ -13,17 +13,23 @@ const DAY_LIMIT = Number(process.env.ASK_RATE_LIMIT_PER_DAY ?? 30);
 export type AskSelectionInput =
     { kind: 'file'; path: string } | { kind: 'group'; dir: string } | null;
 
+export type AskCacheScope = {
+    analysisId: string;
+    commitSha: string | null;
+    schemaVersion: number | null;
+};
+
 type CachedAskPayload = {
     answer: string;
     steps: Array<{ name: string; label: string }>;
 };
 
 export function askCacheKey(
-    analysisId: string,
+    scope: AskCacheScope,
     selection: AskSelectionInput,
     message: string,
 ): string {
-    const normalizedMessage = message.trim().replace(/\s+/g, ' ').toLowerCase();
+    const normalizedMessage = message.trim().replace(/\s+/g, ' ');
     const normalizedSelection = selection
         ? selection.kind === 'file'
             ? `file:${selection.path}`
@@ -34,7 +40,9 @@ export function askCacheKey(
         .update(
             JSON.stringify({
                 v: ASK_CACHE_VERSION,
-                analysisId,
+                analysisId: scope.analysisId,
+                commitSha: scope.commitSha ?? '',
+                schemaVersion: scope.schemaVersion ?? 0,
                 selection: normalizedSelection,
                 message: normalizedMessage,
             }),
