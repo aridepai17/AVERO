@@ -147,9 +147,10 @@ export function LandingPage({ theme }: { theme: Theme }) {
                                 </p>
                                 <p className="text-fg-muted mt-4 max-w-[46ch] text-sm leading-relaxed">
                                     Framework conventions classify entry points, routes, and
-                                    controllers first, while a cached model pass labels remaining
-                                    modules. The resulting graph is stored in Postgres and streamed
-                                    live as each stage finishes.
+                                    controllers during the build. Unclassified modules are labeled
+                                    on demand when you request a file explanation, and those labels
+                                    are cached. The resulting graph is stored in Postgres and
+                                    streamed live as each stage finishes.
                                 </p>
                             </div>
                         </div>
@@ -166,10 +167,10 @@ export function LandingPage({ theme }: { theme: Theme }) {
                             Convention adapters for common TypeScript and JavaScript stacks.
                         </h2>
                         <p className="text-fg-muted mt-5 max-w-[64ch] text-sm leading-relaxed">
-                            Framework conventions classify entry points, routes, and controllers
-                            during the build. Unclassified modules are labeled on demand when you
-                            request a file explanation, and those labels are cached. The resulting
-                            graph is stored in Postgres and streamed live as each stage finishes.
+                            Avero detects stack conventions from repository manifests and file
+                            layout, assigning architectural roles and extracting HTTP routes
+                            automatically. Repositories without a recognized framework still map
+                            cleanly through the generic TypeScript and JavaScript adapter.
                         </p>
 
                         <dl className="border-line mt-12 grid grid-cols-1 border-t border-l sm:grid-cols-2 lg:grid-cols-3">
