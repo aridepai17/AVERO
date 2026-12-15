@@ -214,6 +214,45 @@ export type Database = {
                     },
                 ];
             };
+            ask_threads: {
+                Row: {
+                    analysis_id: string;
+                    created_at: string;
+                    id: string;
+                    messages: NonNullable<Json>;
+                    organization_id: string;
+                    updated_at: string;
+                    user_id: string;
+                };
+                ComputedFields: never;
+                Insert: {
+                    analysis_id: string;
+                    created_at?: string;
+                    id?: string;
+                    messages?: NonNullable<Json>;
+                    organization_id: string;
+                    updated_at?: string;
+                    user_id: string;
+                };
+                Update: {
+                    analysis_id?: string;
+                    created_at?: string;
+                    id?: string;
+                    messages?: NonNullable<Json>;
+                    organization_id?: string;
+                    updated_at?: string;
+                    user_id?: string;
+                };
+                Relationships: [
+                    {
+                        foreignKeyName: 'ask_threads_analysis_id_fkey';
+                        columns: ['analysis_id'];
+                        isOneToOne: false;
+                        referencedRelation: 'analyses';
+                        referencedColumns: ['id'];
+                    },
+                ];
+            };
             edges: {
                 Row: {
                     analysis_id: string;
