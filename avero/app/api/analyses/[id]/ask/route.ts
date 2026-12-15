@@ -118,17 +118,7 @@ export async function POST(
         }
     }
 
-    // 2. Load and verify thread ownership before acquiring stream locks or consuming quota.
-    let priorTurns: StoredTurn[] = [];
-    if (existingThreadId) {
-        const loaded = await loadOwnedThread(existingThreadId, threadOwner);
-        if (!loaded.ok) {
-            return NextResponse.json({ error: loaded.error }, { status: loaded.status });
-        }
-        priorTurns = loaded.turns;
-    }
-
-    // 3. Enforce 1 active Ask stream per user + sliding-window quota before calling Groq.
+    // 2. Enforce 1 active Ask stream per user before verifying/loading thread state or consuming quota.
     const releaseLock = acquireAskStreamLock(userId);
     if (!releaseLock) {
         return NextResponse.json(
@@ -137,6 +127,17 @@ export async function POST(
         );
     }
 
+    let priorTurns: StoredTurn[] = [];
+    if (existingThreadId) {
+        const loaded = await loadOwnedThread(existingThreadId, threadOwner);
+        if (!loaded.ok) {
+            releaseLock();
+            return NextResponse.json({ error: loaded.error }, { status: loaded.status });
+        }
+        priorTurns = loaded.turns;
+    }
+
+    // 3. Consume sliding-window quota after acquiring the stream lock and validating thread ownership.
     const quota = await consumeAskQuota(userId, analysis.organization_id);
     if (!quota.allowed) {
         releaseLock();
@@ -240,12 +241,10 @@ export async function POST(
                 }
 
                 if (!hadError && !cancelled && !request.signal.aborted && fullAnswer.trim()) {
-                    const updatedTurns = [
-                        ...nextTurns,
-                        { role: 'assistant' as const, content: fullAnswer },
-                    ].slice(-MAX_STORED_TURNS);
-
-                    await saveOwnedThread(activeThreadId, threadOwner, updatedTurns).catch(() => {
+                    await appendCompletedExchange(activeThreadId, threadOwner, [
+                        { role: 'user', content: userPrompt },
+                        { role: 'assistant', content: fullAnswer },
+                    ]).catch(() => {
                         // Thread persistence failure should not break a completed stream.
                     });
 
@@ -307,7 +306,7 @@ async function createAgentThread(
                 user_id: owner.userId,
                 organization_id: owner.organizationId,
                 analysis_id: owner.analysisId,
-                messages: initialTurns as unknown as NonNullable<Json>,
+                messages: initialTurns.slice(-MAX_STORED_TURNS) as unknown as NonNullable<Json>,
             })
             .select('id')
             .single();
@@ -349,22 +348,51 @@ async function loadOwnedThread(
     }
 }
 
-async function saveOwnedThread(
+async function appendCompletedExchange(
     threadId: string,
     expected: ThreadOwner,
-    turns: StoredTurn[],
+    exchange: [StoredTurn, StoredTurn],
 ): Promise<void> {
     const admin = createAdminSupabase();
-    await admin
-        .from('ask_threads')
-        .update({
-            messages: turns as unknown as NonNullable<Json>,
-            updated_at: new Date().toISOString(),
-        })
-        .eq('id', threadId)
-        .eq('user_id', expected.userId)
-        .eq('organization_id', expected.organizationId)
-        .eq('analysis_id', expected.analysisId);
+    const maxRetries = 4;
+
+    for (let attempt = 0; attempt < maxRetries; attempt++) {
+        const { data, error } = await admin
+            .from('ask_threads')
+            .select('messages, updated_at')
+            .eq('id', threadId)
+            .eq('user_id', expected.userId)
+            .eq('organization_id', expected.organizationId)
+            .eq('analysis_id', expected.analysisId)
+            .maybeSingle();
+
+        if (error || !data) {
+            return;
+        }
+
+        const currentTurns = parseStoredTurns(data.messages);
+        const mergedTurns = [...currentTurns, ...exchange].slice(-MAX_STORED_TURNS);
+        const nextUpdatedAt = new Date().toISOString();
+
+        // Compare-and-swap on updated_at so a concurrent write across server instances
+        // cannot be clobbered without re-reading the latest messages first.
+        const { data: updatedRows, error: updateError } = await admin
+            .from('ask_threads')
+            .update({
+                messages: mergedTurns as unknown as NonNullable<Json>,
+                updated_at: nextUpdatedAt,
+            })
+            .eq('id', threadId)
+            .eq('user_id', expected.userId)
+            .eq('organization_id', expected.organizationId)
+            .eq('analysis_id', expected.analysisId)
+            .eq('updated_at', data.updated_at)
+            .select('id');
+
+        if (!updateError && Array.isArray(updatedRows) && updatedRows.length > 0) {
+            return;
+        }
+    }
 }
 
 function parseStoredTurns(raw: unknown): StoredTurn[] {
