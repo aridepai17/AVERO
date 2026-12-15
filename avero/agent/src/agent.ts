@@ -13,7 +13,7 @@ import {
     type LangGraphRunnableConfig,
 } from '@langchain/langgraph';
 import type { StructuredToolInterface } from '@langchain/core/tools';
-import { GRAPH_TOOLS } from './tools.js';
+import { GRAPH_TOOLS } from './tools';
 
 const SYSTEM_PROMPT = `You answer structural questions about one parsed TypeScript or JavaScript repository using only the six repository lookup tools.
 

@@ -1,5 +1,7 @@
 import { auth } from '@clerk/nextjs/server';
+import { AIMessage, HumanMessage, type BaseMessage } from '@langchain/core/messages';
 import { NextResponse } from 'next/server';
+import { graph } from '@/agent/src/agent';
 import {
     acquireAskStreamLock,
     askCacheKey,
@@ -10,23 +12,15 @@ import {
     type AskSelectionInput,
 } from '@/lib/ask-guard';
 import { mintAgentToken } from '@/lib/agent-token';
+import { createAdminSupabase } from '@/lib/supabase/admin';
+import type { Json } from '@/lib/supabase/database.types';
 import { createServerSupabase } from '@/lib/supabase/server';
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const AGENT_URL = (process.env.AGENT_URL ?? 'http://localhost:2024').replace(/\/$/, '');
-const LANGSMITH_API_KEY = process.env.LANGSMITH_API_KEY?.trim() || '';
-const MAX_MESSAGE_CHARS = 1_500;
+export const maxDuration = 60;
 
-function agentHeaders(includeJsonContentType = false): Record<string, string> {
-    const headers: Record<string, string> = {};
-    if (includeJsonContentType) {
-        headers['content-type'] = 'application/json';
-    }
-    if (LANGSMITH_API_KEY) {
-        headers['x-api-key'] = LANGSMITH_API_KEY;
-    }
-    return headers;
-}
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_MESSAGE_CHARS = 1_500;
+const MAX_STORED_TURNS = 24;
 
 type AskBody = {
     message: string;
@@ -40,9 +34,10 @@ type ThreadOwner = {
     analysisId: string;
 };
 
-type SeedThreadResult =
-    | { ok: true; threadId: string }
-    | { ok: false; reason: 'create_failed' | 'state_failed'; status: number; error: string };
+type StoredTurn = {
+    role: 'user' | 'assistant';
+    content: string;
+};
 
 export async function POST(
     request: Request,
@@ -112,36 +107,18 @@ export async function POST(
     if (cacheKey) {
         const cached = await readAskCache(supabase, cacheKey);
         if (cached) {
-            const seeded = await seedCachedThread(
-                threadOwner,
-                userPrompt,
-                cached.answer,
-                request.signal,
-            );
+            const seeded = await createAgentThread(threadOwner, [
+                { role: 'user', content: userPrompt },
+                { role: 'assistant', content: cached.answer },
+            ]);
             if (seeded.ok) {
                 return streamCachedAnswer(cached.answer, cached.steps, seeded.threadId);
             }
-            if (seeded.reason === 'create_failed') {
-                return NextResponse.json({ error: seeded.error }, { status: seeded.status });
-            }
-            // State seeding failed on a live agent; fall through to run uncached
-            // so the user still receives a stateful thread for follow-up turns.
+            return NextResponse.json({ error: seeded.error }, { status: seeded.status });
         }
     }
 
-    // 2. Verify thread ownership before acquiring stream locks or consuming quota.
-    if (existingThreadId) {
-        const ownership = await verifyThreadOwnership(
-            existingThreadId,
-            threadOwner,
-            request.signal,
-        );
-        if (!ownership.ok) {
-            return NextResponse.json({ error: ownership.error }, { status: ownership.status });
-        }
-    }
-
-    // 3. Enforce 1 active Ask stream per user + sliding-window quota before calling Groq.
+    // 2. Enforce 1 active Ask stream per user before verifying/loading thread state or consuming quota.
     const releaseLock = acquireAskStreamLock(userId);
     if (!releaseLock) {
         return NextResponse.json(
@@ -150,6 +127,17 @@ export async function POST(
         );
     }
 
+    let priorTurns: StoredTurn[] = [];
+    if (existingThreadId) {
+        const loaded = await loadOwnedThread(existingThreadId, threadOwner);
+        if (!loaded.ok) {
+            releaseLock();
+            return NextResponse.json({ error: loaded.error }, { status: loaded.status });
+        }
+        priorTurns = loaded.turns;
+    }
+
+    // 3. Consume sliding-window quota after acquiring the stream lock and validating thread ownership.
     const quota = await consumeAskQuota(userId, analysis.organization_id);
     if (!quota.allowed) {
         releaseLock();
@@ -162,14 +150,9 @@ export async function POST(
         );
     }
 
-    const toolToken = mintAgentToken({
-        orgId: analysis.organization_id,
-        analysisId: analysis.id,
-    });
-
     let threadId = existingThreadId;
     if (!threadId) {
-        const created = await createAgentThread(threadOwner, request.signal);
+        const created = await createAgentThread(threadOwner, []);
         if (!created.ok) {
             releaseLock();
             return NextResponse.json({ error: created.error }, { status: created.status });
@@ -177,43 +160,19 @@ export async function POST(
         threadId = created.threadId;
     }
 
-    let agentStream: Response;
-    try {
-        agentStream = await fetch(`${AGENT_URL}/threads/${threadId}/runs/stream`, {
-            method: 'POST',
-            headers: agentHeaders(true),
-            body: JSON.stringify({
-                assistant_id: 'avero',
-                input: {
-                    messages: [{ role: 'user', content: userPrompt }],
-                },
-                config: {
-                    configurable: {
-                        tool_token: toolToken,
-                    },
-                },
-                stream_mode: ['updates', 'messages'],
-            }),
-            signal: request.signal,
-        });
-    } catch {
-        releaseLock();
-        return NextResponse.json({ error: 'The repository agent is offline.' }, { status: 503 });
-    }
+    const toolToken = mintAgentToken({
+        orgId: analysis.organization_id,
+        analysisId: analysis.id,
+    });
 
-    if (!agentStream.ok || !agentStream.body) {
-        releaseLock();
-        return NextResponse.json(
-            { error: 'The repository agent could not start a response.' },
-            { status: 502 },
-        );
-    }
+    const nextTurns: StoredTurn[] = [...priorTurns, { role: 'user', content: userPrompt }];
+    const inputMessages: BaseMessage[] = nextTurns.map((turn) =>
+        turn.role === 'user' ? new HumanMessage(turn.content) : new AIMessage(turn.content),
+    );
 
-    const upstream = agentStream.body;
     const activeThreadId = threadId;
     const orgId = analysis.organization_id;
     const encoder = new TextEncoder();
-    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
     let cancelled = false;
     let closed = false;
 
@@ -239,68 +198,66 @@ export async function POST(
             let fullAnswer = '';
             let hadError = false;
 
-            reader = upstream.getReader();
-            const decoder = new TextDecoder();
-            let buffer = '';
+            const emit = (event: string, data: unknown) => {
+                if (
+                    event === 'tool_call' &&
+                    isRecord(data) &&
+                    typeof data.name === 'string' &&
+                    typeof data.label === 'string'
+                ) {
+                    recordedSteps.push({ name: data.name, label: data.label });
+                } else if (event === 'token' && isRecord(data) && typeof data.text === 'string') {
+                    fullAnswer += data.text;
+                } else if (event === 'error') {
+                    hadError = true;
+                }
+                send(event, data);
+            };
 
             try {
-                while (!cancelled) {
-                    const { value, done } = await reader.read();
-                    if (done || cancelled) break;
-                    buffer += decoder.decode(value, { stream: true });
+                const graphStream = await graph.stream(
+                    { messages: inputMessages },
+                    {
+                        streamMode: ['updates', 'messages'],
+                        configurable: { tool_token: toolToken },
+                        signal: request.signal,
+                    },
+                );
 
-                    let boundary = buffer.indexOf('\n\n');
-                    while (boundary !== -1) {
-                        const rawEvent = buffer.slice(0, boundary);
-                        buffer = buffer.slice(boundary + 2);
-                        boundary = buffer.indexOf('\n\n');
+                for await (const chunk of graphStream) {
+                    if (cancelled || request.signal.aborted) break;
+                    if (!Array.isArray(chunk) || chunk.length < 2) continue;
+                    const [mode, payload] = chunk;
+                    if (typeof mode !== 'string') continue;
 
-                        const parsedFrame = parseSseFrame(rawEvent);
-                        if (!parsedFrame) continue;
-                        relayLangGraphFrame(
-                            parsedFrame.event,
-                            parsedFrame.data,
-                            seenToolCalls,
-                            seenToolResults,
-                            streamedTextByMsg,
-                            (event, data) => {
-                                if (
-                                    event === 'tool_call' &&
-                                    isRecord(data) &&
-                                    typeof data.name === 'string' &&
-                                    typeof data.label === 'string'
-                                ) {
-                                    recordedSteps.push({ name: data.name, label: data.label });
-                                } else if (
-                                    event === 'token' &&
-                                    isRecord(data) &&
-                                    typeof data.text === 'string'
-                                ) {
-                                    fullAnswer += data.text;
-                                } else if (event === 'error') {
-                                    hadError = true;
-                                }
-                                send(event, data);
-                            },
-                        );
-                    }
+                    relayLangGraphChunk(
+                        mode,
+                        payload,
+                        seenToolCalls,
+                        seenToolResults,
+                        streamedTextByMsg,
+                        emit,
+                    );
                 }
 
-                if (
-                    !hadError &&
-                    !cancelled &&
-                    !request.signal.aborted &&
-                    cacheKey &&
-                    fullAnswer.trim()
-                ) {
-                    await writeAskCache({
-                        organizationId: orgId,
-                        key: cacheKey,
-                        answer: fullAnswer,
-                        steps: recordedSteps,
-                    }).catch(() => {
-                        // Cache write failure should never break a completed response.
+                if (!hadError && !cancelled && !request.signal.aborted && fullAnswer.trim()) {
+                    await appendCompletedExchange(activeThreadId, threadOwner, [
+                        { role: 'user', content: userPrompt },
+                        { role: 'assistant', content: fullAnswer },
+                    ]).catch(() => {
+                        // Thread persistence failure should not break a completed stream.
                     });
+
+                    if (cacheKey) {
+                        await writeAskCache({
+                            organizationId: orgId,
+                            key: cacheKey,
+                            answer: fullAnswer,
+                            steps: recordedSteps,
+                        }).catch(() => {
+                            // Cache write failure should never break a completed response.
+                        });
+                    }
                 }
 
                 send('done', {});
@@ -311,11 +268,6 @@ export async function POST(
                 }
             } finally {
                 releaseLock();
-                try {
-                    reader?.releaseLock();
-                } catch {
-                    // Reader may already be released or closed.
-                }
                 if (!closed) {
                     closed = true;
                     try {
@@ -330,11 +282,6 @@ export async function POST(
             cancelled = true;
             closed = true;
             releaseLock();
-            if (reader) {
-                void reader.cancel().catch(() => {});
-            } else {
-                void upstream.cancel().catch(() => {});
-            }
         },
     });
 
@@ -349,134 +296,119 @@ export async function POST(
 
 async function createAgentThread(
     owner: ThreadOwner,
-    signal: AbortSignal,
+    initialTurns: StoredTurn[],
 ): Promise<{ ok: true; threadId: string } | { ok: false; status: number; error: string }> {
-    let threadRes: Response;
     try {
-        threadRes = await fetch(`${AGENT_URL}/threads`, {
-            method: 'POST',
-            headers: agentHeaders(true),
-            body: JSON.stringify({
-                metadata: {
-                    user_id: owner.userId,
-                    organization_id: owner.organizationId,
-                    analysis_id: owner.analysisId,
-                },
-            }),
-            signal,
-        });
-    } catch {
-        return { ok: false, status: 503, error: 'The repository agent is offline.' };
-    }
+        const admin = createAdminSupabase();
+        const { data, error } = await admin
+            .from('ask_threads')
+            .insert({
+                user_id: owner.userId,
+                organization_id: owner.organizationId,
+                analysis_id: owner.analysisId,
+                messages: initialTurns.slice(-MAX_STORED_TURNS) as unknown as NonNullable<Json>,
+            })
+            .select('id')
+            .single();
 
-    if (!threadRes.ok) {
-        return { ok: false, status: 503, error: 'The repository agent is unavailable right now.' };
-    }
-
-    const threadData = (await threadRes.json().catch(() => null)) as { thread_id?: unknown } | null;
-    if (typeof threadData?.thread_id !== 'string' || !threadData.thread_id) {
-        return {
-            ok: false,
-            status: 502,
-            error: 'The repository agent returned an invalid session.',
-        };
-    }
-
-    return { ok: true, threadId: threadData.thread_id };
-}
-
-async function seedCachedThread(
-    owner: ThreadOwner,
-    userPrompt: string,
-    answer: string,
-    signal: AbortSignal,
-): Promise<SeedThreadResult> {
-    const created = await createAgentThread(owner, signal);
-    if (!created.ok) {
-        return {
-            ok: false,
-            reason: 'create_failed',
-            status: created.status,
-            error: created.error,
-        };
-    }
-
-    try {
-        const stateRes = await fetch(`${AGENT_URL}/threads/${created.threadId}/state`, {
-            method: 'POST',
-            headers: agentHeaders(true),
-            body: JSON.stringify({
-                values: {
-                    messages: [
-                        { type: 'human', content: userPrompt },
-                        { type: 'ai', content: answer },
-                    ],
-                },
-            }),
-            signal,
-        });
-        if (!stateRes.ok) {
-            void fetch(`${AGENT_URL}/threads/${created.threadId}`, {
-                method: 'DELETE',
-                headers: agentHeaders(),
-            }).catch(() => {});
-            return {
-                ok: false,
-                reason: 'state_failed',
-                status: 502,
-                error: 'The repository agent could not initialize the session.',
-            };
+        if (error || !data?.id) {
+            return { ok: false, status: 500, error: 'Could not start conversation session.' };
         }
-        return { ok: true, threadId: created.threadId };
+        return { ok: true, threadId: data.id };
     } catch {
-        void fetch(`${AGENT_URL}/threads/${created.threadId}`, {
-            method: 'DELETE',
-            headers: agentHeaders(),
-        }).catch(() => {});
-        return {
-            ok: false,
-            reason: 'state_failed',
-            status: 503,
-            error: 'The repository agent is offline.',
-        };
+        return { ok: false, status: 503, error: 'Conversation storage is unavailable right now.' };
     }
 }
 
-async function verifyThreadOwnership(
+async function loadOwnedThread(
     threadId: string,
     expected: ThreadOwner,
-    signal: AbortSignal,
-): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
-    let res: Response;
+): Promise<{ ok: true; turns: StoredTurn[] } | { ok: false; status: number; error: string }> {
     try {
-        res = await fetch(`${AGENT_URL}/threads/${threadId}`, {
-            method: 'GET',
-            headers: agentHeaders(),
-            signal,
-        });
+        const admin = createAdminSupabase();
+        const { data, error } = await admin
+            .from('ask_threads')
+            .select('messages')
+            .eq('id', threadId)
+            .eq('user_id', expected.userId)
+            .eq('organization_id', expected.organizationId)
+            .eq('analysis_id', expected.analysisId)
+            .maybeSingle();
+
+        if (error) {
+            return { ok: false, status: 500, error: 'Could not load conversation thread.' };
+        }
+        if (!data) {
+            return { ok: false, status: 404, error: 'Conversation thread not found' };
+        }
+
+        return { ok: true, turns: parseStoredTurns(data.messages) };
     } catch {
-        return { ok: false, status: 503, error: 'The repository agent is offline.' };
+        return { ok: false, status: 503, error: 'Conversation storage is unavailable right now.' };
     }
+}
 
-    if (res.status === 404) {
-        return { ok: false, status: 404, error: 'Conversation thread not found' };
-    }
-    if (!res.ok) {
-        return { ok: false, status: 503, error: 'The repository agent is unavailable right now.' };
-    }
+async function appendCompletedExchange(
+    threadId: string,
+    expected: ThreadOwner,
+    exchange: [StoredTurn, StoredTurn],
+): Promise<void> {
+    const admin = createAdminSupabase();
+    const maxRetries = 4;
 
-    const data: unknown = await res.json().catch(() => null);
-    const meta = isRecord(data) && isRecord(data.metadata) ? data.metadata : null;
-    if (
-        !meta ||
-        meta.user_id !== expected.userId ||
-        meta.organization_id !== expected.organizationId ||
-        meta.analysis_id !== expected.analysisId
-    ) {
-        return { ok: false, status: 404, error: 'Conversation thread not found' };
-    }
+    for (let attempt = 0; attempt < maxRetries; attempt++) {
+        const { data, error } = await admin
+            .from('ask_threads')
+            .select('messages, updated_at')
+            .eq('id', threadId)
+            .eq('user_id', expected.userId)
+            .eq('organization_id', expected.organizationId)
+            .eq('analysis_id', expected.analysisId)
+            .maybeSingle();
 
-    return { ok: true };
+        if (error || !data) {
+            return;
+        }
+
+        const currentTurns = parseStoredTurns(data.messages);
+        const mergedTurns = [...currentTurns, ...exchange].slice(-MAX_STORED_TURNS);
+        const nextUpdatedAt = new Date().toISOString();
+
+        // Compare-and-swap on updated_at so a concurrent write across server instances
+        // cannot be clobbered without re-reading the latest messages first.
+        const { data: updatedRows, error: updateError } = await admin
+            .from('ask_threads')
+            .update({
+                messages: mergedTurns as unknown as NonNullable<Json>,
+                updated_at: nextUpdatedAt,
+            })
+            .eq('id', threadId)
+            .eq('user_id', expected.userId)
+            .eq('organization_id', expected.organizationId)
+            .eq('analysis_id', expected.analysisId)
+            .eq('updated_at', data.updated_at)
+            .select('id');
+
+        if (!updateError && Array.isArray(updatedRows) && updatedRows.length > 0) {
+            return;
+        }
+    }
+}
+
+function parseStoredTurns(raw: unknown): StoredTurn[] {
+    if (!Array.isArray(raw)) return [];
+    const turns: StoredTurn[] = [];
+    for (const item of raw) {
+        if (!isRecord(item)) continue;
+        if (
+            (item.role === 'user' || item.role === 'assistant') &&
+            typeof item.content === 'string' &&
+            item.content.length > 0
+        ) {
+            turns.push({ role: item.role, content: item.content });
+        }
+    }
+    return turns;
 }
 
 function streamCachedAnswer(
@@ -514,39 +446,21 @@ function streamCachedAnswer(
     });
 }
 
-function relayLangGraphFrame(
+function relayLangGraphChunk(
     event: string,
-    rawData: string,
+    payload: unknown,
     seenToolCalls: Set<string>,
     seenToolResults: Set<string>,
     streamedTextByMsg: Map<string, string>,
     send: (event: string, data: unknown) => void,
 ): void {
-    let payload: unknown;
-    try {
-        payload = JSON.parse(rawData);
-    } catch {
-        return;
-    }
-
-    if (event === 'error') {
-        const raw =
-            isRecord(payload) && typeof payload.message === 'string'
-                ? payload.message
-                : 'Agent run failed';
-        send('error', { message: friendlyUpstreamError(raw) });
-        return;
-    }
-
-    if (event === 'messages' || event.startsWith('messages/')) {
-        if (event === 'messages/metadata') return;
+    if (event === 'messages') {
         if (!Array.isArray(payload) || payload.length < 1) return;
         const msg = payload[0];
         const meta = payload[1];
         if (!isRecord(msg)) return;
         if (isRecord(meta) && meta.langgraph_node === 'tools') return;
-        const type = typeof msg.type === 'string' ? msg.type : '';
-        if (type !== 'ai' && type !== 'AIMessageChunk') return;
+        if (!isAssistantChunk(msg)) return;
 
         const text = extractMessageText(msg.content);
         if (!text) return;
@@ -559,8 +473,6 @@ function relayLangGraphFrame(
             const delta = text.slice(prev.length);
             streamedTextByMsg.set(msgId, text);
             if (delta) send('token', { text: delta });
-        } else if (event === 'messages/complete') {
-            return;
         } else {
             streamedTextByMsg.set(msgId, prev + text);
             send('token', { text });
@@ -588,8 +500,7 @@ function relayLangGraphFrame(
                         });
                     }
                 }
-                const type = typeof msg.type === 'string' ? msg.type : '';
-                if (type === 'tool') {
+                if (isToolResultMessage(msg)) {
                     const id = typeof msg.tool_call_id === 'string' ? msg.tool_call_id : '';
                     const name = typeof msg.name === 'string' ? msg.name : '';
                     if (!id || seenToolResults.has(id)) continue;
@@ -603,6 +514,28 @@ function relayLangGraphFrame(
             }
         }
     }
+}
+
+function isAssistantChunk(msg: Record<string, unknown>): boolean {
+    const type = typeof msg.type === 'string' ? msg.type : '';
+    if (type === 'ai' || type === 'AIMessageChunk') return true;
+    const getType = msg._getType;
+    if (typeof getType === 'function') {
+        const resolved = (getType as () => unknown).call(msg);
+        return resolved === 'ai';
+    }
+    return false;
+}
+
+function isToolResultMessage(msg: Record<string, unknown>): boolean {
+    const type = typeof msg.type === 'string' ? msg.type : '';
+    if (type === 'tool') return true;
+    const getType = msg._getType;
+    if (typeof getType === 'function') {
+        const resolved = (getType as () => unknown).call(msg);
+        return resolved === 'tool';
+    }
+    return false;
 }
 
 function describeToolCall(name: string, args: Record<string, unknown>): string {
@@ -648,20 +581,6 @@ function extractMessageText(content: unknown): string {
         }
     }
     return out;
-}
-
-function parseSseFrame(frame: string): { event: string; data: string } | null {
-    let event = 'message';
-    const dataLines: string[] = [];
-    for (const line of frame.split('\n')) {
-        if (line.startsWith('event:')) {
-            event = line.slice(6).trim();
-        } else if (line.startsWith('data:')) {
-            dataLines.push(line.slice(5).trim());
-        }
-    }
-    if (dataLines.length === 0) return null;
-    return { event, data: dataLines.join('\n') };
 }
 
 function formatPromptWithSelection(message: string, selection: AskSelectionInput): string {
